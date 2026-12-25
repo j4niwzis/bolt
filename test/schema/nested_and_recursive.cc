@@ -149,7 +149,8 @@ TEST(Schema, RecursiveWireNodeAndDepthGuard) {
 
   auto too_deep = bolt::try_read<WireNode>(bytes, {.max_depth = 1});
   ASSERT_FALSE(too_deep);
-  EXPECT_EQ(too_deep.error().kind, bolt::error_kind::depth_limit_exceeded);
+  ASSERT_TRUE(too_deep.error().is<bolt::err::depth_limit_exceeded>());
+  EXPECT_EQ(too_deep.error().as<bolt::err::depth_limit_exceeded>()->limit, 1u);
 }
 
 TEST(Schema, RecursiveUniquePtrAndMutualRecursion) {

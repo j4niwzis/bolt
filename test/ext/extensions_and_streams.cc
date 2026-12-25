@@ -142,19 +142,19 @@ struct codec<shapes::MiniJson> {
   }
   static constexpr std::expected<shapes::MiniJson, error> read(auto &r, const rule_type &rule) {
     auto parse = [](std::string_view sv) -> std::expected<shapes::MiniJson, error> {
-      if (!sv.starts_with("{\"k\":\"")) return std::unexpected(error{error_kind::custom, 0});
+      if (!sv.starts_with("{\"k\":\"")) return std::unexpected(error{err::custom{}, 0});
       sv.remove_prefix(6);
       auto q = sv.find("\",\"n\":");
-      if (q == std::string_view::npos) return std::unexpected(error{error_kind::custom, 0});
+      if (q == std::string_view::npos) return std::unexpected(error{err::custom{}, 0});
       std::string key(sv.substr(0, q));
       sv.remove_prefix(q + 6);
-      if (sv.empty() || sv.back() != '}') return std::unexpected(error{error_kind::custom, 0});
+      if (sv.empty() || sv.back() != '}') return std::unexpected(error{err::custom{}, 0});
       sv.remove_suffix(1);
       bool neg = false;
       if (!sv.empty() && sv.front() == '-') { neg = true; sv.remove_prefix(1); }
       std::int32_t num = 0;
       for (char c : sv) {
-        if (c < '0' || c > '9') return std::unexpected(error{error_kind::custom, 0});
+        if (c < '0' || c > '9') return std::unexpected(error{err::custom{}, 0});
         num = num * 10 + (c - '0');
       }
       return shapes::MiniJson{std::move(key), neg ? -num : num};

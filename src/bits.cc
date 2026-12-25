@@ -9,6 +9,7 @@ module;
 export module bolt.bits;
 
 import std;
+import splice;
 
 export namespace bolt {
 
@@ -18,34 +19,116 @@ inline constexpr bool has_start_lifetime_as = true;
 inline constexpr bool has_start_lifetime_as = false;
 #endif
 
-enum class error_kind : std::uint8_t {
-  none = 0,
-  unexpected_eof,
-  buffer_too_small,
-  trailing_data,
-  non_canonical_padding,
-  non_canonical_varint,
-  varint_overflow,
-  invalid_variant_index,
-  out_of_range,
-  non_finite_float,
-  invalid_utf8,
-  length_limit_exceeded,
-  element_limit_exceeded,
-  depth_limit_exceeded,
-  allocation_limit_exceeded,
-  duplicate_or_unsorted_key,
-  missing_terminator,
-  custom,
+namespace err {
+struct unexpected_eof { friend constexpr bool operator==(const unexpected_eof &, const unexpected_eof &) = default; };
+struct buffer_too_small { friend constexpr bool operator==(const buffer_too_small &, const buffer_too_small &) = default; };
+struct trailing_data { friend constexpr bool operator==(const trailing_data &, const trailing_data &) = default; };
+struct non_canonical_padding { friend constexpr bool operator==(const non_canonical_padding &, const non_canonical_padding &) = default; };
+struct non_canonical_varint { friend constexpr bool operator==(const non_canonical_varint &, const non_canonical_varint &) = default; };
+struct varint_overflow { friend constexpr bool operator==(const varint_overflow &, const varint_overflow &) = default; };
+struct invalid_variant_index {
+  std::size_t index = 0;
+  std::size_t max_alternatives = 0;
+  friend constexpr bool operator==(const invalid_variant_index &, const invalid_variant_index &) = default;
 };
+struct out_of_range { friend constexpr bool operator==(const out_of_range &, const out_of_range &) = default; };
+struct non_finite_float { friend constexpr bool operator==(const non_finite_float &, const non_finite_float &) = default; };
+struct invalid_utf8 { friend constexpr bool operator==(const invalid_utf8 &, const invalid_utf8 &) = default; };
+struct length_limit_exceeded {
+  std::size_t actual = 0;
+  std::size_t limit = 0;
+  friend constexpr bool operator==(const length_limit_exceeded &, const length_limit_exceeded &) = default;
+};
+struct element_limit_exceeded {
+  std::size_t actual = 0;
+  std::size_t limit = 0;
+  friend constexpr bool operator==(const element_limit_exceeded &, const element_limit_exceeded &) = default;
+};
+struct depth_limit_exceeded {
+  std::size_t limit = 0;
+  friend constexpr bool operator==(const depth_limit_exceeded &, const depth_limit_exceeded &) = default;
+};
+struct allocation_limit_exceeded {
+  std::size_t requested = 0;
+  std::size_t limit = 0;
+  friend constexpr bool operator==(const allocation_limit_exceeded &, const allocation_limit_exceeded &) = default;
+};
+struct duplicate_or_unsorted_key { friend constexpr bool operator==(const duplicate_or_unsorted_key &, const duplicate_or_unsorted_key &) = default; };
+struct missing_terminator { friend constexpr bool operator==(const missing_terminator &, const missing_terminator &) = default; };
+struct custom {
+  std::uint32_t code = 0;
+  friend constexpr bool operator==(const custom &, const custom &) = default;
+};
+} // namespace err
+
+using error_kind = spl::variant<
+    err::unexpected_eof,
+    err::buffer_too_small,
+    err::trailing_data,
+    err::non_canonical_padding,
+    err::non_canonical_varint,
+    err::varint_overflow,
+    err::invalid_variant_index,
+    err::out_of_range,
+    err::non_finite_float,
+    err::invalid_utf8,
+    err::length_limit_exceeded,
+    err::element_limit_exceeded,
+    err::depth_limit_exceeded,
+    err::allocation_limit_exceeded,
+    err::duplicate_or_unsorted_key,
+    err::missing_terminator,
+    err::custom>;
 
 struct error {
-  error_kind kind = error_kind::none;
+  error_kind kind{err::unexpected_eof{}};
   std::size_t bit_offset = 0;
 
   [[nodiscard]] constexpr std::size_t byte_offset() const noexcept { return bit_offset / 8u; }
+
+  template <class E>
+  [[nodiscard]] constexpr bool is() const noexcept {
+    return spl::holds_alternative<E>(kind);
+  }
+
+  template <class E>
+  [[nodiscard]] constexpr const E *as() const noexcept {
+    return spl::get_if<E>(&kind);
+  }
+
   friend constexpr bool operator==(const error &, const error &) = default;
 };
+
+struct bolt_error : std::runtime_error {
+  error err;
+
+  explicit bolt_error(error e)
+      : std::runtime_error("bolt error"), err(std::move(e)) {}
+};
+
+template <bool Throw, class R>
+using result_t = std::conditional_t<Throw, R, std::expected<R, error>>;
+
+struct no_error_slot {};
+
+namespace detail {
+
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::cold, gnu::noinline, noreturn]]
+#else
+[[noreturn]]
+#endif
+void throw_bolt_error_rt(error e);
+
+[[noreturn]] constexpr void raise_error(error e) {
+  if consteval {
+    throw bolt_error(std::move(e));
+  } else {
+    throw_bolt_error_rt(std::move(e));
+  }
+}
+
+} // namespace detail
 
 struct limits {
   std::size_t max_bytes = 1u << 20;     // 1 MiB default total decoded byte cap
@@ -53,6 +136,7 @@ struct limits {
   std::size_t max_depth = 32u;          // Max recursion/nesting depth
   bool allow_non_finite = false;        // Reject NaN / +-Inf by default
   bool check_utf8 = true;               // Strict UTF-8 validation by default
+  bool verify_map_view = true;          // Verify strict key order / entry validity on map_view decode
 };
 
 // Runtime SIMD kernels (implemented in src/simd.cc with automatic x86-64 AVX2/SSE2 dispatch,
@@ -61,7 +145,7 @@ namespace simd {
 
 struct varint_batch_res {
   std::size_t bytes_consumed = 0;
-  error_kind err = error_kind::none;
+  std::optional<error_kind> err{};
 };
 
 [[nodiscard]] std::size_t find_non_ascii(const char *p, std::size_t n) noexcept;
@@ -247,23 +331,31 @@ struct iterator_sink {
 
 // ---- Single-pass LSB-first canonical bit writer ---------------------------
 
-template <class Sink>
+template <class Sink, bool Throw = false>
 class bit_writer {
 public:
+  static constexpr bool throws = Throw;
   Sink sink;
   std::uint64_t acc = 0;
   unsigned nbits = 0;
   std::size_t total_bits = 0;
-  error err{};
+  [[no_unique_address]] std::conditional_t<Throw, no_error_slot, std::optional<error>> err{};
 
   constexpr bit_writer() requires std::default_initializable<Sink> : sink() {}
   constexpr explicit bit_writer(Sink s) : sink(std::move(s)) {}
 
-  [[nodiscard]] constexpr bool ok() const noexcept { return err.kind == error_kind::none; }
+  [[nodiscard]] constexpr bool ok() const noexcept {
+    if constexpr (Throw) return true;
+    else return !err.has_value();
+  }
   [[nodiscard]] constexpr bool is_byte_aligned() const noexcept { return (nbits & 7u) == 0u; }
 
-  constexpr void fail(error_kind k) noexcept {
-    if (err.kind == error_kind::none) err = {k, total_bits};
+  constexpr void fail(error_kind k) {
+    if constexpr (Throw) {
+      detail::raise_error(error{std::move(k), total_bits});
+    } else {
+      if (!err) err = error{std::move(k), total_bits};
+    }
   }
 
   // Flush accumulated whole bytes: single 8-byte mov on span_sink, or deferred until >= 32 bits!
@@ -282,7 +374,7 @@ public:
     }
     while (nbits >= 8u) {
       if (!sink.put(static_cast<std::uint8_t>(acc & 0xFFu))) {
-        fail(error_kind::buffer_too_small);
+        fail(error_kind{err::buffer_too_small{}});
         return;
       }
       acc >>= 8u;
@@ -293,7 +385,7 @@ public:
   constexpr void write_bits(std::uint64_t value, unsigned count) {
     if (!ok() || count == 0u) return;
     if (count > 64u) {
-      fail(error_kind::out_of_range);
+      fail(error_kind{err::out_of_range{}});
       return;
     }
     const std::uint64_t mask = (count == 64u) ? ~std::uint64_t{0} : ((std::uint64_t{1} << count) - 1u);
@@ -339,7 +431,7 @@ public:
     if (nbits > 0u) {
       total_bits += (8u - nbits);
       if (!sink.put(static_cast<std::uint8_t>(acc & 0xFFu))) {
-        fail(error_kind::buffer_too_small);
+        fail(error_kind{err::buffer_too_small{}});
         return;
       }
       acc = 0;
@@ -353,7 +445,7 @@ public:
     if (!ok() || n == 0u) return;
     if constexpr (Sink::supports_bulk) {
       if (!sink.put_bulk(src, n)) {
-        fail(error_kind::buffer_too_small);
+        fail(error_kind{err::buffer_too_small{}});
         return;
       }
       total_bits += n * 8u;
@@ -361,7 +453,7 @@ public:
       const auto *p = static_cast<const unsigned char *>(src);
       for (std::size_t i = 0; i < n; ++i) {
         if (!sink.put(static_cast<std::uint8_t>(p[i]))) {
-          fail(error_kind::buffer_too_small);
+          fail(error_kind{err::buffer_too_small{}});
           return;
         }
         total_bits += 8u;
@@ -379,7 +471,7 @@ public:
       const std::size_t written =
           simd::encode_uleb128_u32_batch(src, count, sink.out.data() + sink.pos, sink.out.size() - sink.pos, batch_ok);
       if (!batch_ok) {
-        fail(error_kind::buffer_too_small);
+        fail(error_kind{err::buffer_too_small{}});
         return true;
       }
       sink.pos += written;
@@ -406,7 +498,7 @@ public:
     if !consteval {
       if constexpr (Sink::supports_bulk) {
         if (!sink.put_bulk(data.data(), data.size())) {
-          fail(error_kind::buffer_too_small);
+          fail(error_kind{err::buffer_too_small{}});
           return;
         }
         total_bits += data.size() * 8u;
@@ -415,7 +507,7 @@ public:
     }
     for (std::byte b : data) {
       if (!sink.put(std::to_integer<std::uint8_t>(b))) {
-        fail(error_kind::buffer_too_small);
+        fail(error_kind{err::buffer_too_small{}});
         return;
       }
       total_bits += 8u;
@@ -428,7 +520,7 @@ public:
     if !consteval {
       if constexpr (Sink::supports_bulk) {
         if (!sink.put_bulk(data.data(), data.size())) {
-          fail(error_kind::buffer_too_small);
+          fail(error_kind{err::buffer_too_small{}});
           return;
         }
         total_bits += data.size() * 8u;
@@ -437,7 +529,7 @@ public:
     }
     for (char c : data) {
       if (!sink.put(static_cast<std::uint8_t>(static_cast<unsigned char>(c)))) {
-        fail(error_kind::buffer_too_small);
+        fail(error_kind{err::buffer_too_small{}});
         return;
       }
       total_bits += 8u;
@@ -461,7 +553,7 @@ public:
     constexpr byte_out_iterator &operator=(char c) {
       if (w && w->ok()) {
         if (!w->sink.put(static_cast<std::uint8_t>(static_cast<unsigned char>(c)))) {
-          w->fail(error_kind::buffer_too_small);
+          w->fail(error_kind{err::buffer_too_small{}});
         } else {
           w->total_bits += 8u;
         }
@@ -714,11 +806,23 @@ template <class Container, class Alloc>
 
 // ---- Single-pass LSB-first bounds-checked bit reader ----------------------
 
-template <class Source = span_source<std::byte>, class Alloc = default_alloc_t>
+#define BOLT_TRY_VOID(expr)                                                                        \
+  do {                                                                                             \
+    if constexpr (Throw) {                                                                         \
+      (expr);                                                                                      \
+    } else {                                                                                       \
+      if (auto _bolt_v = (expr); !_bolt_v) return std::unexpected(std::move(_bolt_v.error()));     \
+    }                                                                                              \
+  } while (false)
+
+template <class Source = span_source<std::byte>, class Alloc = default_alloc_t, bool Throw = false>
 class bit_reader {
 public:
   using source_type = Source;
   using allocator_type = Alloc;
+  static constexpr bool throws = Throw;
+  template <class R> using res_t = result_t<Throw, R>;
+
   Source src;
   [[no_unique_address]] Alloc alloc;
   std::uint64_t acc = 0;
@@ -734,6 +838,25 @@ public:
 
   constexpr explicit bit_reader(Source s, limits l, Alloc a)
       : src(std::move(s)), alloc(std::move(a)), lim(l) {}
+
+  template <class R>
+  [[nodiscard]] constexpr res_t<R> fail(error e) const {
+    if constexpr (Throw) {
+      detail::raise_error(std::move(e));
+    } else {
+      return std::unexpected(std::move(e));
+    }
+  }
+
+  template <class R>
+  [[nodiscard]] constexpr res_t<R> fail(error_kind k, std::size_t pos) const {
+    return fail<R>(error{std::move(k), pos});
+  }
+
+  template <class R>
+  [[nodiscard]] constexpr res_t<R> fail(error_kind k) const {
+    return fail<R>(error{std::move(k), bit_pos});
+  }
 
   [[nodiscard]] constexpr bool is_byte_aligned() const noexcept { return (nbits & 7u) == 0u; }
 
@@ -778,14 +901,14 @@ public:
     }
   }
 
-  constexpr std::expected<std::uint64_t, error> read_bits(unsigned count) {
+  constexpr res_t<std::uint64_t> read_bits(unsigned count) {
     if (count == 0u) return std::uint64_t{0};
-    if (count > 64u) return std::unexpected(error{error_kind::out_of_range, bit_pos});
+    if (count > 64u) return fail<std::uint64_t>(err::out_of_range{});
 
     if (count <= 56u) {
       if (nbits < count) {
         refill_fast();
-        if (nbits < count) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+        if (nbits < count) return fail<std::uint64_t>(err::unexpected_eof{});
       }
       const std::uint64_t mask = (std::uint64_t{1} << count) - 1u;
       const std::uint64_t out = acc & mask;
@@ -795,17 +918,23 @@ public:
       return out;
     }
 
-    auto lo = read_bits(32u);
-    if (!lo) return std::unexpected(lo.error());
-    auto hi = read_bits(count - 32u);
-    if (!hi) return std::unexpected(hi.error());
-    return *lo | (*hi << 32u);
+    if constexpr (Throw) {
+      const auto lo = read_bits(32u);
+      const auto hi = read_bits(count - 32u);
+      return lo | (hi << 32u);
+    } else {
+      auto lo = read_bits(32u);
+      if (!lo) return std::unexpected(lo.error());
+      auto hi = read_bits(count - 32u);
+      if (!hi) return std::unexpected(hi.error());
+      return *lo | (*hi << 32u);
+    }
   }
 
-  constexpr std::expected<bool, error> read_bool() {
+  constexpr res_t<bool> read_bool() {
     if (nbits == 0u) {
       refill_fast();
-      if (nbits == 0u) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+      if (nbits == 0u) return fail<bool>(err::unexpected_eof{});
     }
     const bool out = (acc & 1u) != 0u;
     acc >>= 1u;
@@ -814,13 +943,13 @@ public:
     return out;
   }
 
-  constexpr std::expected<void, error> align_to_byte() {
-    if (nbits == 0u) return {};
+  constexpr res_t<void> align_to_byte() {
+    if (nbits == 0u) return res_t<void>();
     const unsigned pad = nbits & 7u;
     if (pad != 0u) {
       const std::uint64_t mask = (std::uint64_t{1} << pad) - 1u;
       if ((acc & mask) != 0u) {
-        return std::unexpected(error{error_kind::non_canonical_padding, bit_pos});
+        return fail<void>(err::non_canonical_padding{});
       }
       acc >>= pad;
       nbits -= pad;
@@ -844,33 +973,33 @@ public:
     }
     acc = 0;
     nbits = 0;
-    return {};
+    return res_t<void>();
   }
 
   // Raw aligned bulk read into contiguous memory (used by aligned fixed/float array fast-path).
-  std::expected<void, error> read_aligned_raw(void *dst, std::size_t nbytes)
+  res_t<void> read_aligned_raw(void *dst, std::size_t nbytes)
     requires(Source::is_contiguous)
   {
-    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
-    if (nbytes > src.remaining_bytes()) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+    BOLT_TRY_VOID(align_to_byte());
+    if (nbytes > src.remaining_bytes()) return fail<void>(err::unexpected_eof{});
     src.copy_unchecked(dst, nbytes);
     bit_pos += nbytes * 8u;
-    return {};
+    return res_t<void>();
   }
 
   // SIMD batch decode for aligned vector<uint32_t> on contiguous source.
-  std::expected<void, error> read_aligned_u32_varints(std::uint32_t *dst, std::size_t count)
+  res_t<void> read_aligned_u32_varints(std::uint32_t *dst, std::size_t count)
     requires(Source::is_contiguous)
   {
-    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    BOLT_TRY_VOID(align_to_byte());
     const std::size_t start_pos = bit_pos;
     auto res = simd::decode_uleb128_u32_batch(src.data.data() + src.pos, src.remaining_bytes(), dst, count);
-    if (res.err != error_kind::none) {
-      return std::unexpected(error{res.err, start_pos + res.bytes_consumed * 8u});
+    if (res.err) {
+      return fail<void>(*res.err, start_pos + res.bytes_consumed * 8u);
     }
     src.pos += res.bytes_consumed;
     bit_pos += res.bytes_consumed * 8u;
-    return {};
+    return res_t<void>();
   }
 
   // Strictly UB-free aligned span view (only enabled for contiguous sources of matching object type,
@@ -878,10 +1007,10 @@ public:
   template <class ElemT>
     requires(Source::is_contiguous && (std::same_as<ElemT, typename Source::element_type> ||
                                        (std::same_as<ElemT, char> && has_start_lifetime_as)))
-  constexpr std::expected<std::span<const ElemT>, error> read_aligned_view(std::size_t len) {
-    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+  constexpr res_t<std::span<const ElemT>> read_aligned_view(std::size_t len) {
+    BOLT_TRY_VOID(align_to_byte());
     auto s = src.take_span(len);
-    if (!s) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+    if (!s) return fail<std::span<const ElemT>>(err::unexpected_eof{});
     bit_pos += len * 8u;
     if constexpr (std::same_as<ElemT, typename Source::element_type>) {
       return *s;
@@ -895,12 +1024,12 @@ public:
 
   // Copy aligned bytes into StringT (std::string, std::pmr::string, or custom-allocator basic_string).
   template <class StringT = std::string, class LocalAlloc>
-  constexpr std::expected<StringT, error> read_aligned_string(std::size_t len, const LocalAlloc &local_alloc) {
-    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+  constexpr res_t<StringT> read_aligned_string(std::size_t len, const LocalAlloc &local_alloc) {
+    BOLT_TRY_VOID(align_to_byte());
     if constexpr (Source::is_contiguous) {
-      if (len > src.remaining_bytes()) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+      if (len > src.remaining_bytes()) return fail<StringT>(err::unexpected_eof{});
     }
-    if (auto c = charge_alloc(len); !c) return std::unexpected(c.error());
+    BOLT_TRY_VOID(charge_alloc(len));
     StringT s = make_with_alloc<StringT>(local_alloc);
     if !consteval {
       if constexpr (Source::is_contiguous) {
@@ -916,7 +1045,7 @@ public:
           ok_copy = src.copy_exact(buf, n);
           return ok_copy ? n : 0u;
         });
-        if (!ok_copy) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+        if (!ok_copy) return fail<StringT>(err::unexpected_eof{});
         bit_pos += len * 8u;
         return s;
       }
@@ -924,7 +1053,7 @@ public:
     s.reserve(len);
     for (std::size_t i = 0; i < len; ++i) {
       auto b = src.get_byte();
-      if (!b) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+      if (!b) return fail<StringT>(err::unexpected_eof{});
       s.push_back(static_cast<char>(*b));
       bit_pos += 8u;
     }
@@ -932,17 +1061,17 @@ public:
   }
 
   template <class StringT = std::string>
-  constexpr std::expected<StringT, error> read_aligned_string(std::size_t len) {
+  constexpr res_t<StringT> read_aligned_string(std::size_t len) {
     return read_aligned_string<StringT>(len, alloc);
   }
 
   template <class VecT = std::vector<std::byte>, class LocalAlloc>
-  constexpr std::expected<VecT, error> read_aligned_byte_vec(std::size_t len, const LocalAlloc &local_alloc) {
-    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+  constexpr res_t<VecT> read_aligned_byte_vec(std::size_t len, const LocalAlloc &local_alloc) {
+    BOLT_TRY_VOID(align_to_byte());
     if constexpr (Source::is_contiguous) {
-      if (len > src.remaining_bytes()) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+      if (len > src.remaining_bytes()) return fail<VecT>(err::unexpected_eof{});
     }
-    if (auto c = charge_alloc(len); !c) return std::unexpected(c.error());
+    BOLT_TRY_VOID(charge_alloc(len));
     VecT out = make_with_alloc<VecT>(local_alloc);
     if !consteval {
       if constexpr (Source::is_contiguous) {
@@ -953,7 +1082,7 @@ public:
       } else if constexpr (Source::is_chunked) {
         out.resize(len);
         if (!src.copy_exact(out.data(), len)) {
-          return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+          return fail<VecT>(err::unexpected_eof{});
         }
         bit_pos += len * 8u;
         return out;
@@ -962,7 +1091,7 @@ public:
     out.reserve(len);
     for (std::size_t i = 0; i < len; ++i) {
       auto b = src.get_byte();
-      if (!b) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+      if (!b) return fail<VecT>(err::unexpected_eof{});
       out.push_back(static_cast<std::byte>(*b));
       bit_pos += 8u;
     }
@@ -970,14 +1099,14 @@ public:
   }
 
   template <class VecT = std::vector<std::byte>>
-  constexpr std::expected<VecT, error> read_aligned_byte_vec(std::size_t len) {
+  constexpr res_t<VecT> read_aligned_byte_vec(std::size_t len) {
     return read_aligned_byte_vec<VecT>(len, alloc);
   }
 
   // Single-pass NUL-terminated aligned byte stream (propagates allocator too!).
   template <class StringT = std::string, class LocalAlloc>
-  constexpr std::expected<StringT, error> read_until_nul(std::size_t max_len, const LocalAlloc &local_alloc) {
-    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+  constexpr res_t<StringT> read_until_nul(std::size_t max_len, const LocalAlloc &local_alloc) {
+    BOLT_TRY_VOID(align_to_byte());
     const std::size_t cap = std::min(max_len, lim.max_bytes);
     if !consteval {
       if constexpr (Source::is_contiguous) {
@@ -985,11 +1114,11 @@ public:
         const std::size_t search = std::min(cap + 1u, avail);
         const void *found = std::memchr(src.data.data() + src.pos, 0, search);
         if (!found) {
-          return std::unexpected(error{avail <= cap ? error_kind::missing_terminator : error_kind::length_limit_exceeded, bit_pos});
+          return fail<StringT>(avail <= cap ? error_kind{err::missing_terminator{}} : error_kind{err::length_limit_exceeded{cap, cap}});
         }
         const std::size_t len = static_cast<std::size_t>(
             static_cast<const unsigned char *>(found) - static_cast<const unsigned char *>(static_cast<const void *>(src.data.data() + src.pos)));
-        if (auto c = charge_alloc(len); !c) return std::unexpected(c.error());
+        BOLT_TRY_VOID(charge_alloc(len));
         StringT out = make_with_alloc<StringT>(local_alloc);
         out.resize_and_overwrite(len, [&](char *buf, std::size_t n) noexcept {
           if (n > 0u) std::memcpy(buf, src.data.data() + src.pos, n);
@@ -1003,27 +1132,27 @@ public:
     StringT out = make_with_alloc<StringT>(local_alloc);
     for (std::size_t i = 0; i <= cap; ++i) {
       auto b = src.get_byte();
-      if (!b) return std::unexpected(error{error_kind::missing_terminator, bit_pos});
+      if (!b) return fail<StringT>(err::missing_terminator{});
       bit_pos += 8u;
       if (*b == 0u) return out;
-      if (i == cap) return std::unexpected(error{error_kind::length_limit_exceeded, bit_pos});
-      if (auto c = charge_alloc(1u); !c) return std::unexpected(c.error());
+      if (i == cap) return fail<StringT>(err::length_limit_exceeded{cap, cap});
+      BOLT_TRY_VOID(charge_alloc(1u));
       out.push_back(static_cast<char>(*b));
     }
-    return std::unexpected(error{error_kind::length_limit_exceeded, bit_pos});
+    return fail<StringT>(err::length_limit_exceeded{cap, cap});
   }
 
   template <class StringT = std::string>
-  constexpr std::expected<StringT, error> read_until_nul(std::size_t max_len) {
+  constexpr res_t<StringT> read_until_nul(std::size_t max_len) {
     return read_until_nul<StringT>(max_len, alloc);
   }
 
   // Zero-copy NUL-terminated view when reading from contiguous char buffer
   // (or contiguous std::byte buffer when std::start_lifetime_as_array is available!).
-  constexpr std::expected<std::string_view, error> read_until_nul_view(std::size_t max_len)
+  constexpr res_t<std::string_view> read_until_nul_view(std::size_t max_len)
     requires(Source::has_char_objects || (Source::is_contiguous && has_start_lifetime_as))
   {
-    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    BOLT_TRY_VOID(align_to_byte());
     const std::size_t cap = std::min(max_len, lim.max_bytes);
     const std::size_t avail = src.remaining_bytes();
     auto make_sv = [&](std::size_t len) noexcept -> std::string_view {
@@ -1044,7 +1173,7 @@ public:
       const std::size_t search = std::min(cap + 1u, avail);
       const void *found = std::memchr(src.data.data() + src.pos, 0, search);
       if (!found) {
-        return std::unexpected(error{avail <= cap ? error_kind::missing_terminator : error_kind::length_limit_exceeded, bit_pos});
+        return fail<std::string_view>(avail <= cap ? error_kind{err::missing_terminator{}} : error_kind{err::length_limit_exceeded{cap, cap}});
       }
       const std::size_t len = static_cast<std::size_t>(
           static_cast<const unsigned char *>(found) - static_cast<const unsigned char *>(static_cast<const void *>(src.data.data() + src.pos)));
@@ -1059,11 +1188,11 @@ public:
       if (is_nul(i)) return make_sv(i);
     }
     if (avail > cap && is_nul(cap)) return make_sv(cap);
-    return std::unexpected(error{avail <= cap ? error_kind::missing_terminator : error_kind::length_limit_exceeded, bit_pos});
+    return fail<std::string_view>(avail <= cap ? error_kind{err::missing_terminator{}} : error_kind{err::length_limit_exceeded{cap, cap}});
   }
 
   template <std::unsigned_integral U>
-  constexpr std::expected<U, error> read_uleb128() {
+  constexpr res_t<U> read_uleb128() {
     constexpr unsigned max_bits = sizeof(U) * 8u;
     const std::size_t start_pos = bit_pos;
 
@@ -1080,7 +1209,7 @@ public:
         if (nbits >= 16u) {
           const std::uint64_t b1 = (acc >> 8u) & 0xFFu;
           if ((b1 & 0x80u) == 0u) {
-            if (b1 == 0u) return std::unexpected(error{error_kind::non_canonical_varint, start_pos});
+            if (b1 == 0u) return fail<U>(err::non_canonical_varint{}, start_pos);
             acc >>= 16u;
             nbits -= 16u;
             bit_pos += 16u;
@@ -1093,20 +1222,25 @@ public:
     std::uint64_t result = 0;
     unsigned shift = 0;
     for (unsigned step = 0;; ++step) {
-      auto byte_exp = read_bits(8u);
-      if (!byte_exp) return std::unexpected(byte_exp.error());
-      const std::uint8_t b = static_cast<std::uint8_t>(*byte_exp);
+      std::uint8_t b = 0;
+      if constexpr (Throw) {
+        b = static_cast<std::uint8_t>(read_bits(8u));
+      } else {
+        auto byte_exp = read_bits(8u);
+        if (!byte_exp) return std::unexpected(byte_exp.error());
+        b = static_cast<std::uint8_t>(*byte_exp);
+      }
       const std::uint64_t low = b & 0x7Fu;
       const bool cont = (b & 0x80u) != 0u;
       if (!cont && step > 0u && low == 0u) {
-        return std::unexpected(error{error_kind::non_canonical_varint, start_pos});
+        return fail<U>(err::non_canonical_varint{}, start_pos);
       }
       if (shift >= max_bits) {
-        return std::unexpected(error{error_kind::varint_overflow, start_pos});
+        return fail<U>(err::varint_overflow{}, start_pos);
       }
       const unsigned avail = max_bits - shift;
       if (avail < 7u && (low >> avail) != 0u) {
-        return std::unexpected(error{error_kind::varint_overflow, start_pos});
+        return fail<U>(err::varint_overflow{}, start_pos);
       }
       result |= low << shift;
       if (!cont) return static_cast<U>(result);
@@ -1115,42 +1249,94 @@ public:
   }
 
   template <std::signed_integral S>
-  constexpr std::expected<S, error> read_sleb128() {
+  constexpr res_t<S> read_sleb128() {
     using U = std::make_unsigned_t<S>;
-    auto zz = read_uleb128<U>();
-    if (!zz) return std::unexpected(zz.error());
-    const U v = *zz;
+    U v{};
+    if constexpr (Throw) {
+      v = read_uleb128<U>();
+    } else {
+      auto zz = read_uleb128<U>();
+      if (!zz) return std::unexpected(zz.error());
+      v = *zz;
+    }
     return static_cast<S>((v >> 1u) ^ (~(v & 1u) + 1u));
   }
 
-  constexpr std::expected<void, error> charge_alloc(std::size_t bytes) noexcept {
+  constexpr res_t<void> charge_alloc(std::size_t bytes) {
     if (bytes > lim.max_bytes || alloc_bytes > lim.max_bytes - bytes) {
-      return std::unexpected(error{error_kind::allocation_limit_exceeded, bit_pos});
+      return fail<void>(err::allocation_limit_exceeded{bytes, lim.max_bytes});
     }
     alloc_bytes += bytes;
-    return {};
+    return res_t<void>();
   }
 
-  constexpr std::expected<void, error> enter_depth(std::size_t local_max) noexcept {
+  constexpr res_t<void> enter_depth(std::size_t local_max) {
     const std::size_t cap = std::min(local_max, lim.max_depth);
     if (depth >= cap) {
-      return std::unexpected(error{error_kind::depth_limit_exceeded, bit_pos});
+      return fail<void>(err::depth_limit_exceeded{cap});
     }
     ++depth;
-    return {};
+    return res_t<void>();
   }
 
   constexpr void leave_depth() noexcept {
     if (depth > 0u) --depth;
   }
 
-  constexpr std::expected<void, error> finish_exact() {
-    if (auto a = align_to_byte(); !a) return a;
+  constexpr res_t<void> finish_exact() {
+    BOLT_TRY_VOID(align_to_byte());
     if (!src.eof()) {
-      return std::unexpected(error{error_kind::trailing_data, bit_pos});
+      return fail<void>(err::trailing_data{});
     }
-    return {};
+    return res_t<void>();
+  }
+
+  // O(1) bit skip on contiguous buffers (used by fixed-stride map_view).
+  constexpr res_t<void> skip_bits(std::size_t total)
+    requires(Source::is_contiguous)
+  {
+    if (total == 0u) return res_t<void>();
+    if (total <= nbits) {
+      acc = (total == 64u) ? 0u : (acc >> total);
+      nbits -= static_cast<unsigned>(total);
+      bit_pos += total;
+      return res_t<void>();
+    }
+    total -= nbits;
+    bit_pos += nbits;
+    acc = 0;
+    nbits = 0;
+    const std::size_t full_bytes = total >> 3u;
+    const unsigned rem_bits = static_cast<unsigned>(total & 7u);
+    const std::size_t need_bytes = full_bytes + (rem_bits != 0u ? 1u : 0u);
+    if (need_bytes > src.remaining_bytes()) {
+      return fail<void>(err::unexpected_eof{});
+    }
+    src.pos += full_bytes;
+    bit_pos += full_bytes * 8u;
+    if (rem_bits != 0u) {
+      if constexpr (Throw) {
+        (void)read_bits(rem_bits);
+      } else {
+        auto dummy = read_bits(rem_bits);
+        if (!dummy) return std::unexpected(dummy.error());
+      }
+    }
+    return res_t<void>();
+  }
+
+  // Position a fresh contiguous reader at an exact bit offset from buffer start.
+  constexpr res_t<void> seek_bit_offset(std::size_t offset)
+    requires(Source::is_contiguous)
+  {
+    acc = 0;
+    nbits = 0;
+    bit_pos = 0;
+    src.pos = 0;
+    return skip_bits(offset);
   }
 };
+
+#undef BOLT_TRY_VOID
 
 } // namespace bolt

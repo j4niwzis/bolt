@@ -96,37 +96,37 @@ varint_batch_res decode_uleb128_u32_avx2(
         continue;
       }
     }
-    if (pos >= avail) return {pos, error_kind::unexpected_eof};
+    if (pos >= avail) return {pos, err::unexpected_eof{}};
     const unsigned b0 = p[pos++];
     if (b0 < 0x80u) {
       dst[i++] = b0;
       continue;
     }
-    if (pos >= avail) return {pos - 1u, error_kind::unexpected_eof};
+    if (pos >= avail) return {pos - 1u, err::unexpected_eof{}};
     const unsigned b1 = p[pos++];
     if (b1 < 0x80u) {
-      if (b1 == 0u) return {pos - 2u, error_kind::non_canonical_varint};
+      if (b1 == 0u) return {pos - 2u, err::non_canonical_varint{}};
       dst[i++] = (b0 & 0x7Fu) | (b1 << 7u);
       continue;
     }
     std::uint32_t res = (b0 & 0x7Fu) | ((b1 & 0x7Fu) << 7u);
     unsigned shift = 14u;
     for (;;) {
-      if (pos >= avail) return {pos, error_kind::unexpected_eof};
+      if (pos >= avail) return {pos, err::unexpected_eof{}};
       const unsigned b = p[pos++];
       const unsigned low = b & 0x7Fu;
       const bool cont = (b & 0x80u) != 0u;
-      if (!cont && low == 0u) return {pos, error_kind::non_canonical_varint};
-      if (shift >= 32u) return {pos, error_kind::varint_overflow};
+      if (!cont && low == 0u) return {pos, err::non_canonical_varint{}};
+      if (shift >= 32u) return {pos, err::varint_overflow{}};
       const unsigned rem_bits = 32u - shift;
-      if (rem_bits < 7u && (low >> rem_bits) != 0u) return {pos, error_kind::varint_overflow};
+      if (rem_bits < 7u && (low >> rem_bits) != 0u) return {pos, err::varint_overflow{}};
       res |= low << shift;
       if (!cont) break;
       shift += 7u;
     }
     dst[i++] = res;
   }
-  return {pos, error_kind::none};
+  return {pos, std::nullopt};
 }
 
 __attribute__((target("avx2")))
@@ -304,37 +304,37 @@ varint_batch_res decode_uleb128_u32_batch(
       }
     }
 #endif
-    if (pos >= avail) return {pos, error_kind::unexpected_eof};
+    if (pos >= avail) return {pos, err::unexpected_eof{}};
     const unsigned b0 = p[pos++];
     if (b0 < 0x80u) {
       dst[i++] = b0;
       continue;
     }
-    if (pos >= avail) return {pos - 1u, error_kind::unexpected_eof};
+    if (pos >= avail) return {pos - 1u, err::unexpected_eof{}};
     const unsigned b1 = p[pos++];
     if (b1 < 0x80u) {
-      if (b1 == 0u) return {pos - 2u, error_kind::non_canonical_varint};
+      if (b1 == 0u) return {pos - 2u, err::non_canonical_varint{}};
       dst[i++] = (b0 & 0x7Fu) | (b1 << 7u);
       continue;
     }
     std::uint32_t res = (b0 & 0x7Fu) | ((b1 & 0x7Fu) << 7u);
     unsigned shift = 14u;
     for (;;) {
-      if (pos >= avail) return {pos, error_kind::unexpected_eof};
+      if (pos >= avail) return {pos, err::unexpected_eof{}};
       const unsigned b = p[pos++];
       const unsigned low = b & 0x7Fu;
       const bool cont = (b & 0x80u) != 0u;
-      if (!cont && low == 0u) return {pos, error_kind::non_canonical_varint};
-      if (shift >= 32u) return {pos, error_kind::varint_overflow};
+      if (!cont && low == 0u) return {pos, err::non_canonical_varint{}};
+      if (shift >= 32u) return {pos, err::varint_overflow{}};
       const unsigned rem_bits = 32u - shift;
-      if (rem_bits < 7u && (low >> rem_bits) != 0u) return {pos, error_kind::varint_overflow};
+      if (rem_bits < 7u && (low >> rem_bits) != 0u) return {pos, err::varint_overflow{}};
       res |= low << shift;
       if (!cont) break;
       shift += 7u;
     }
     dst[i++] = res;
   }
-  return {pos, error_kind::none};
+  return {pos, std::nullopt};
 }
 
 std::size_t encode_uleb128_u32_batch(
@@ -384,3 +384,16 @@ std::size_t encode_uleb128_u32_batch(
 }
 
 } // namespace bolt::simd
+
+namespace bolt::detail {
+
+#if defined(__clang__) || defined(__GNUC__)
+[[gnu::cold, gnu::noinline, noreturn]]
+#else
+[[noreturn]]
+#endif
+void throw_bolt_error_rt(error e) {
+  throw bolt_error(std::move(e));
+}
+
+} // namespace bolt::detail

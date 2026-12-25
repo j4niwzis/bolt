@@ -111,7 +111,7 @@ TEST(Bits, NativeCppBitfieldsViaIndexSchema) {
   std::array<std::byte, 1> bad{std::byte{7}}; // mode=7 (>6)
   auto bad_got = bolt::try_read<HwReg>(bad);
   ASSERT_FALSE(bad_got);
-  EXPECT_EQ(bad_got.error().kind, bolt::error_kind::out_of_range);
+  EXPECT_TRUE(bad_got.error().is<bolt::err::out_of_range>());
 }
 
 TEST(Bits, SplVariantUsesMinimalBitTag) {

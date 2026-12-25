@@ -432,7 +432,7 @@ template <class T>
 void require_eq(const std::expected<T, bolt::error> &got, const T &orig, const char *tag) {
   if (!got) {
     std::fprintf(stderr, "%s FAILED with bolt::error kind=%u bit_offset=%zu\n",
-                 tag, static_cast<unsigned>(got.error().kind), got.error().bit_offset);
+                 tag, static_cast<unsigned>(got.error().kind.index()), got.error().bit_offset);
     std::exit(1);
   }
   if (!(*got == orig)) {

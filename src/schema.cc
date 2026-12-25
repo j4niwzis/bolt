@@ -153,6 +153,52 @@ template <class T> struct is_map : std::false_type {};
 template <class K, class V, class C, class A> struct is_map<std::map<K, V, C, A>> : std::true_type {};
 template <class T> inline constexpr bool is_map_v = is_map<std::remove_cvref_t<T>>::value;
 
+// Tag bases for zero-copy O(log N) map views (defined in bolt.read) and indexed maps.
+struct map_view_base {};
+struct indexed_map_view_base {};
+
+template <class T>
+inline constexpr bool is_map_view_v = std::derived_from<std::remove_cvref_t<T>, map_view_base>;
+
+template <class T>
+inline constexpr bool is_indexed_map_view_v = std::derived_from<std::remove_cvref_t<T>, indexed_map_view_base>;
+
+// Non-owning wrapper to serialize any std::map with a compact random-access offset table
+// so receivers can decode it as bolt::indexed_map_view<K, V> with O(log N) zero-copy lookup.
+template <class Map>
+  requires is_map_v<Map>
+struct indexed_map_ref {
+  using map_type = std::remove_cvref_t<Map>;
+  using key_type = typename map_type::key_type;
+  using mapped_type = typename map_type::mapped_type;
+  const map_type &map;
+};
+
+template <class Map>
+  requires is_map_v<Map>
+[[nodiscard]] constexpr indexed_map_ref<Map> indexed(const Map &m) noexcept {
+  return indexed_map_ref<Map>{m};
+}
+
+// Owning wrapper for a map serialized with an offset table (can be decoded into indexed_map or indexed_map_view).
+template <class K, class V, class Compare = std::less<K>, class Alloc = std::allocator<std::pair<const K, V>>>
+struct indexed_map {
+  using map_type = std::map<K, V, Compare, Alloc>;
+  using key_type = K;
+  using mapped_type = V;
+  map_type value{};
+
+  friend constexpr bool operator==(const indexed_map &, const indexed_map &) = default;
+};
+
+template <class T> struct is_indexed_map_ref : std::false_type {};
+template <class M> struct is_indexed_map_ref<indexed_map_ref<M>> : std::true_type {};
+template <class T> inline constexpr bool is_indexed_map_ref_v = is_indexed_map_ref<std::remove_cvref_t<T>>::value;
+
+template <class T> struct is_indexed_map : std::false_type {};
+template <class K, class V, class C, class A> struct is_indexed_map<indexed_map<K, V, C, A>> : std::true_type {};
+template <class T> inline constexpr bool is_indexed_map_v = is_indexed_map<std::remove_cvref_t<T>>::value;
+
 template <class T> struct is_variant : std::false_type {};
 template <class... Ts> struct is_variant<std::variant<Ts...>> : std::true_type {};
 template <class... Ts> struct is_variant<spl::variant<Ts...>> : std::true_type {};
@@ -246,7 +292,9 @@ concept plain_aggregate = std::is_aggregate_v<std::remove_cvref_t<T>> &&
                           !is_std_array_v<T> &&
                           !is_bits_v<T> && !is_ranged_v<T> && !is_bounded_v<T> && !is_box_v<T> &&
                           !is_optional_v<T> && !is_unique_ptr_v<T> && !is_vector_v<T> &&
-                          !is_map_v<T> && !is_variant_v<T> && !string_like<T> && !raw_bytes_like<T> &&
+                          !is_map_v<T> && !is_map_view_v<T> && !is_indexed_map_view_v<T> &&
+                          !is_indexed_map_ref_v<T> && !is_indexed_map_v<T> &&
+                          !is_variant_v<T> && !string_like<T> && !raw_bytes_like<T> &&
                           !has_custom_codec<T>;
 
 // ---- C++26 structured binding packs for aggregates (including bitfields!) --
@@ -536,7 +584,8 @@ struct rule_type {
     } else if constexpr (is_box_v<T>) {
       using Inner = typename T::value_type;
       return opt_rule<typename rule_type<Inner, Seen>::type>{};
-    } else if constexpr (is_map_v<T>) {
+    } else if constexpr (is_map_v<T> || is_map_view_v<T> || is_indexed_map_view_v<T> ||
+                         is_indexed_map_ref_v<T> || is_indexed_map_v<T>) {
       return map_rule<typename rule_type<typename T::key_type, Seen>::type,
                       typename rule_type<typename T::mapped_type, Seen>::type>{};
     } else if constexpr (is_variant_v<T>) {
@@ -837,8 +886,13 @@ consteval std::uint64_t schema_hash_impl(std::uint64_t h, const Rule &rule) {
   } else if constexpr (is_box_v<T>) {
     h = fnv_mix(h, 0x33u);
     return schema_hash_impl<typename T::value_type, Seen>(h, rule.each);
-  } else if constexpr (is_map_v<T>) {
+  } else if constexpr (is_map_v<T> || is_map_view_v<T>) {
     h = fnv_mix(h, 0x34u);
+    h = fnv_mix(h, rule.max_len.value_or(0u));
+    h = schema_hash_impl<typename T::key_type, Seen>(h, rule.key);
+    return schema_hash_impl<typename T::mapped_type, Seen>(h, rule.value);
+  } else if constexpr (is_indexed_map_v<T> || is_indexed_map_ref_v<T> || is_indexed_map_view_v<T>) {
+    h = fnv_mix(h, 0x35u);
     h = fnv_mix(h, rule.max_len.value_or(0u));
     h = schema_hash_impl<typename T::key_type, Seen>(h, rule.key);
     return schema_hash_impl<typename T::mapped_type, Seen>(h, rule.value);
@@ -871,6 +925,67 @@ template <class T>
 [[nodiscard]] consteval std::uint64_t schema_hash() {
   constexpr auto r = schema_rule_of<T>();
   return detail::schema_hash_impl<T, detail::seen_list<>>(14695981039346656037ull, r);
+}
+
+// Compile-time fixed bit width of a type under a given rule (std::nullopt if variable-length).
+template <class RawT, class Rule>
+[[nodiscard]] constexpr std::optional<std::size_t> fixed_bit_width(const Rule &rule) {
+  using T = std::remove_cvref_t<RawT>;
+  if constexpr (std::same_as<Rule, recursive_rule>) {
+    return std::nullopt;
+  } else if constexpr (has_adl_proxy<T>) {
+    constexpr auto p = bolt_as(type<T>{});
+    using WireT = std::remove_cvref_t<decltype(p.to_wire(std::declval<const T &>()))>;
+    return fixed_bit_width<WireT>(rule);
+  } else if constexpr (has_codec_trait<T> || has_adl_codec<T>) {
+    return std::nullopt;
+  } else if constexpr (std::same_as<T, bool>) {
+    return std::size_t{1u};
+  } else if constexpr (std::same_as<T, std::byte>) {
+    return std::size_t{8u};
+  } else if constexpr (is_bits_v<T>) {
+    return std::size_t{T::width};
+  } else if constexpr (is_ranged_v<T>) {
+    return std::size_t{T::width};
+  } else if constexpr (std::is_enum_v<T>) {
+    return fixed_bit_width<std::underlying_type_t<T>>(rule);
+  } else if constexpr (std::integral<T>) {
+    if (rule.bits) return static_cast<std::size_t>(*rule.bits);
+    if constexpr (sizeof(T) == 1u) return std::size_t{8u};
+    return std::nullopt;
+  } else if constexpr (std::floating_point<T>) {
+    return sizeof(T) * 8u;
+  } else if constexpr (is_std_array_v<T>) {
+    using Elem = typename T::value_type;
+    auto ew = fixed_bit_width<Elem>(rule.each);
+    if (!ew) return std::nullopt;
+    return std::tuple_size_v<T> * (*ew);
+  } else if constexpr (plain_aggregate<T>) {
+    constexpr std::size_t n = detail::aggregate_arity<T>();
+    if constexpr (n == 0u) {
+      return std::size_t{0u};
+    } else {
+      std::size_t total = 0;
+      bool ok = true;
+      [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+        (([&] {
+          if (!ok) return;
+          auto w = fixed_bit_width<detail::field_value_t<Is, T>>(rule.template get<Is>());
+          if (!w) ok = false;
+          else total += *w;
+        }()), ...);
+      }(std::make_index_sequence<n>{});
+      return ok ? std::optional<std::size_t>{total} : std::nullopt;
+    }
+  } else {
+    return std::nullopt;
+  }
+}
+
+template <class T>
+[[nodiscard]] consteval std::optional<std::size_t> fixed_bit_width() {
+  constexpr auto r = schema_rule_of<T>();
+  return fixed_bit_width<T>(r);
 }
 
 // ---- Per-field / per-container / per-variant runtime allocator plans ------
