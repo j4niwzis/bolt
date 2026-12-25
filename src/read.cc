@@ -391,6 +391,33 @@ public:
 
 namespace detail {
 
+template <class Reader>
+struct finish_guard {
+  Reader &r;
+  int uncaught;
+  constexpr explicit finish_guard(Reader &rd) noexcept
+      : r(rd), uncaught([]() noexcept { if consteval { return 0; } else { return std::uncaught_exceptions(); } }()) {}
+  constexpr ~finish_guard() noexcept(false) {
+    if consteval {
+      r.finish_exact();
+    } else {
+      if (std::uncaught_exceptions() == uncaught) r.finish_exact();
+    }
+  }
+};
+
+template <class Reader>
+struct depth_guard {
+  Reader &r;
+  constexpr ~depth_guard() noexcept { r.leave_depth(); }
+};
+
+template <class Fn>
+struct lazy_prvalue {
+  Fn fn;
+  constexpr operator decltype(auto)() && { return std::move(fn)(); }
+};
+
 template <class RawT, class Source, class ReaderAlloc, bool Throw, class Rule, class AllocCtx, class ActivePlan>
 constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     bit_reader<Source, ReaderAlloc, Throw> &r, const Rule &rule, const AllocCtx &alloc_ctx, const ActivePlan &active_plan) {
@@ -402,9 +429,8 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     BOLT_READ_VOID(r.enter_depth(rule.max_depth.value_or(r.lim.max_depth)));
     constexpr auto top_rule = schema_rule_of<T>();
     if constexpr (Throw) {
-      T res = read_one<T>(r, top_rule, ctx, active_plan);
-      r.leave_depth();
-      return res;
+      depth_guard dg{r};
+      return read_one<T>(r, top_rule, ctx, active_plan);
     } else {
       auto res = read_one<T>(r, top_rule, ctx, active_plan);
       r.leave_depth();
@@ -669,42 +695,65 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     return vec;
   } else if constexpr (is_std_array_v<T>) {
     using Elem = typename T::value_type;
-    auto read_elem = [&]() {
+    auto read_elem = [&]() -> result_t<Throw, Elem> {
       if constexpr (is_seq_alloc_plan_v<Ctx>) {
         return read_one<Elem>(r, rule.each, resolve_self(ctx.elem, active_plan), active_plan);
       } else {
         return read_one<Elem>(r, rule.each, ctx, active_plan);
       }
     };
-    T arr{};
-    for (std::size_t i = 0; i < arr.size(); ++i) {
-      if constexpr (Throw) {
-        arr[i] = read_elem();
-      } else {
+    if constexpr (Throw) {
+      return [&]<std::size_t... Is>(std::index_sequence<Is...>) -> T {
+        return T{((void)Is, read_elem())...};
+      }(std::make_index_sequence<std::tuple_size_v<T>>{});
+    } else {
+      T arr{};
+      for (std::size_t i = 0; i < arr.size(); ++i) {
         auto elem = read_elem();
         if (!elem) return std::unexpected(elem.error());
         arr[i] = std::move(*elem);
       }
+      return arr;
     }
-    return arr;
   } else if constexpr (is_optional_v<T>) {
     using Inner = typename T::value_type;
     BOLT_READ_VAL(has, r.read_bool());
     if (!has) return T{std::nullopt};
-    BOLT_READ_VAL(v, read_one<Inner>(r, rule.each, ctx, active_plan));
-    return T{std::move(v)};
+    if constexpr (Throw) {
+      if constexpr (std::move_constructible<Inner>) {
+        return T{read_one<Inner>(r, rule.each, ctx, active_plan)};
+      } else {
+        return T{std::in_place, lazy_prvalue{[&]() -> Inner {
+                   return read_one<Inner>(r, rule.each, ctx, active_plan);
+                 }}};
+      }
+    } else {
+      auto v = read_one<Inner>(r, rule.each, ctx, active_plan);
+      if (!v) return std::unexpected(v.error());
+      return T{std::move(*v)};
+    }
   } else if constexpr (is_unique_ptr_v<T>) {
     using Inner = typename T::element_type;
     BOLT_READ_VAL(has, r.read_bool());
     if (!has) return T{nullptr};
     BOLT_READ_VOID(r.charge_alloc(sizeof(Inner)));
-    BOLT_READ_VAL(v, read_one<Inner>(r, rule.each, ctx, active_plan));
-    return std::make_unique<Inner>(std::move(v));
+    if constexpr (Throw) {
+      return std::unique_ptr<Inner>(new Inner(read_one<Inner>(r, rule.each, ctx, active_plan)));
+    } else {
+      auto v = read_one<Inner>(r, rule.each, ctx, active_plan);
+      if (!v) return std::unexpected(v.error());
+      return std::make_unique<Inner>(std::move(*v));
+    }
   } else if constexpr (is_box_v<T>) {
     using Inner = typename T::value_type;
     BOLT_READ_VOID(r.charge_alloc(sizeof(Inner)));
-    BOLT_READ_VAL(v, read_one<Inner>(r, rule.each, ctx, active_plan));
-    return box<Inner>{std::move(v)};
+    if constexpr (Throw) {
+      return box<Inner>{std::unique_ptr<Inner>(new Inner(read_one<Inner>(r, rule.each, ctx, active_plan)))};
+    } else {
+      auto v = read_one<Inner>(r, rule.each, ctx, active_plan);
+      if (!v) return std::unexpected(v.error());
+      return box<Inner>{std::move(*v)};
+    }
   } else if constexpr (is_map_v<T>) {
     using K = typename T::key_type;
     using V = typename T::mapped_type;
@@ -927,15 +976,24 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
       }
     };
     if constexpr (Throw) {
-      std::optional<T> out;
-      [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-        (([&] {
-          if (tag == Is) {
-            out.emplace(std::in_place_index<Is>, dispatch_alt.template operator()<Is>());
+      auto dispatch_prvalue = [&]<std::size_t I>(auto &self) -> T {
+        if (tag == I) {
+          using Alt = typename VT::template alt_t<I>;
+          if constexpr (std::move_constructible<Alt>) {
+            return T(std::in_place_index<I>, dispatch_alt.template operator()<I>());
+          } else {
+            return T(std::in_place_index<I>, lazy_prvalue{[&]() -> Alt {
+                       return dispatch_alt.template operator()<I>();
+                     }});
           }
-        }()), ...);
-      }(std::make_index_sequence<VT::size>{});
-      return std::move(*out);
+        }
+        if constexpr (I + 1u < VT::size) {
+          return self.template operator()<I + 1u>(self);
+        } else {
+          detail::raise_error(error{err::invalid_variant_index{static_cast<std::size_t>(tag), VT::size}, start});
+        }
+      };
+      return dispatch_prvalue.template operator()<0>(dispatch_prvalue);
     } else {
       std::expected<T, error> out =
           std::unexpected(error{err::invalid_variant_index{static_cast<std::size_t>(tag), VT::size}, start});
@@ -1125,15 +1183,14 @@ template <class T, byte_chunk_producer Producer, allocator_arg_like Alloc>
   return val;
 }
 
-// ---- Direct-throwing entry points (zero std::expected on the hot path!) ---
+// ---- Direct-throwing entry points (zero std::expected + guaranteed copy elision!) ---
 
 template <class T, std::input_iterator It, std::sentinel_for<It> Sent>
 [[nodiscard]] constexpr T read(It first, Sent last, limits l = {}) {
   bit_reader<range_source<It, Sent>, default_alloc_t, true> r{range_source<It, Sent>{std::move(first), std::move(last)}, l};
   constexpr auto rule = schema_rule_of<T>();
-  T val = detail::read_one<T>(r, rule, default_alloc, default_alloc);
-  r.finish_exact();
-  return val;
+  detail::finish_guard guard{r};
+  return detail::read_one<T>(r, rule, default_alloc, default_alloc);
 }
 
 template <class T, std::input_iterator It, std::sentinel_for<It> Sent, allocator_arg_like Alloc>
@@ -1142,9 +1199,8 @@ template <class T, std::input_iterator It, std::sentinel_for<It> Sent, allocator
   using RootAlloc = std::remove_cvref_t<decltype(root_sa)>;
   bit_reader<range_source<It, Sent>, RootAlloc, true> r{range_source<It, Sent>{std::move(first), std::move(last)}, l, root_sa};
   constexpr auto rule = schema_rule_of<T>();
-  T val = detail::read_one<T>(r, rule, alloc, alloc);
-  r.finish_exact();
-  return val;
+  detail::finish_guard guard{r};
+  return detail::read_one<T>(r, rule, alloc, alloc);
 }
 
 template <class T, std::ranges::input_range R>
@@ -1156,9 +1212,8 @@ template <class T, std::ranges::input_range R>
     const std::span<const Elem> sp(std::ranges::data(rng), std::ranges::size(rng));
     bit_reader<span_source<Elem>, default_alloc_t, true> r{span_source<Elem>{sp, 0}, l};
     constexpr auto rule = schema_rule_of<T>();
-    T val = detail::read_one<T>(r, rule, default_alloc, default_alloc);
-    r.finish_exact();
-    return val;
+    detail::finish_guard guard{r};
+    return detail::read_one<T>(r, rule, default_alloc, default_alloc);
   } else {
     return read<T>(std::ranges::begin(rng), std::ranges::end(rng), l);
   }
@@ -1175,9 +1230,8 @@ template <class T, std::ranges::input_range R, allocator_arg_like Alloc>
     using RootAlloc = std::remove_cvref_t<decltype(root_sa)>;
     bit_reader<span_source<Elem>, RootAlloc, true> r{span_source<Elem>{sp, 0}, l, root_sa};
     constexpr auto rule = schema_rule_of<T>();
-    T val = detail::read_one<T>(r, rule, alloc, alloc);
-    r.finish_exact();
-    return val;
+    detail::finish_guard guard{r};
+    return detail::read_one<T>(r, rule, alloc, alloc);
   } else {
     return read<T>(std::ranges::begin(rng), std::ranges::end(rng), alloc, l);
   }
@@ -1192,9 +1246,10 @@ template <class T, std::ranges::contiguous_range R>
   const std::span<const Elem> sp(std::ranges::data(rng), std::ranges::size(rng));
   bit_reader<span_source<Elem>, default_alloc_t, true> r{span_source<Elem>{sp, 0}, l};
   constexpr auto rule = schema_rule_of<T>();
-  T val = detail::read_one<T>(r, rule, default_alloc, default_alloc);
-  r.align_to_byte();
-  return prefix_result<T, Elem>{std::move(val), r.src.rest()};
+  return prefix_result<T, Elem>{
+      detail::read_one<T>(r, rule, default_alloc, default_alloc),
+      (r.align_to_byte(), r.src.rest()),
+  };
 }
 
 template <class T, std::ranges::contiguous_range R, allocator_arg_like Alloc>
@@ -1208,9 +1263,10 @@ template <class T, std::ranges::contiguous_range R, allocator_arg_like Alloc>
   using RootAlloc = std::remove_cvref_t<decltype(root_sa)>;
   bit_reader<span_source<Elem>, RootAlloc, true> r{span_source<Elem>{sp, 0}, l, root_sa};
   constexpr auto rule = schema_rule_of<T>();
-  T val = detail::read_one<T>(r, rule, alloc, alloc);
-  r.align_to_byte();
-  return prefix_result<T, Elem>{std::move(val), r.src.rest()};
+  return prefix_result<T, Elem>{
+      detail::read_one<T>(r, rule, alloc, alloc),
+      (r.align_to_byte(), r.src.rest()),
+  };
 }
 
 template <class T, byte_chunk_producer Producer>
@@ -1218,9 +1274,8 @@ template <class T, byte_chunk_producer Producer>
   bit_reader<chunk_source<std::remove_cvref_t<Producer>>, default_alloc_t, true> r{
       chunk_source<std::remove_cvref_t<Producer>>{std::forward<Producer>(prod)}, l};
   constexpr auto rule = schema_rule_of<T>();
-  T val = detail::read_one<T>(r, rule, default_alloc, default_alloc);
-  r.finish_exact();
-  return val;
+  detail::finish_guard guard{r};
+  return detail::read_one<T>(r, rule, default_alloc, default_alloc);
 }
 
 template <class T, byte_chunk_producer Producer, allocator_arg_like Alloc>
@@ -1230,9 +1285,8 @@ template <class T, byte_chunk_producer Producer, allocator_arg_like Alloc>
   bit_reader<chunk_source<std::remove_cvref_t<Producer>>, RootAlloc, true> r{
       chunk_source<std::remove_cvref_t<Producer>>{std::forward<Producer>(prod)}, l, root_sa};
   constexpr auto rule = schema_rule_of<T>();
-  T val = detail::read_one<T>(r, rule, alloc, alloc);
-  r.finish_exact();
-  return val;
+  detail::finish_guard guard{r};
+  return detail::read_one<T>(r, rule, alloc, alloc);
 }
 
 } // namespace bolt

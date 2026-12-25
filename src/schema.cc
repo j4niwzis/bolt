@@ -89,11 +89,13 @@ public:
   using value_type = T;
   std::unique_ptr<T> ptr;
 
-  constexpr box() : ptr(std::make_unique<T>()) {}
-  constexpr box(T v) : ptr(std::make_unique<T>(std::move(v))) {}
-  constexpr box(const box &other) : ptr(other.ptr ? std::make_unique<T>(*other.ptr) : nullptr) {}
+  constexpr box() requires std::default_initializable<T> : ptr(std::make_unique<T>()) {}
+  constexpr explicit box(std::unique_ptr<T> p) noexcept : ptr(std::move(p)) {}
+  constexpr box(T v) requires std::move_constructible<T> : ptr(std::make_unique<T>(std::move(v))) {}
+  constexpr box(const box &other) requires std::copy_constructible<T>
+      : ptr(other.ptr ? std::make_unique<T>(*other.ptr) : nullptr) {}
   constexpr box(box &&) noexcept = default;
-  constexpr box &operator=(const box &other) {
+  constexpr box &operator=(const box &other) requires std::copy_constructible<T> {
     if (this != &other) ptr = other.ptr ? std::make_unique<T>(*other.ptr) : nullptr;
     return *this;
   }
@@ -249,11 +251,20 @@ template <class T, class Enable = void>
 struct codec {};
 
 template <class T>
-concept has_codec_trait = requires(bit_writer<counting_sink> &w, const T &v, bit_reader<span_source<std::byte>> &r) {
+concept has_codec_trait = requires(
+    bit_writer<counting_sink> &w,
+    const T &v,
+    bit_reader<span_source<std::byte>, default_alloc_t, false> &r,
+    bit_reader<span_source<std::byte>, default_alloc_t, true> &tr) {
   requires(requires { codec<std::remove_cvref_t<T>>::write(w, v); codec<std::remove_cvref_t<T>>::read(r); } ||
+           requires { codec<std::remove_cvref_t<T>>::write(w, v); codec<std::remove_cvref_t<T>>::read(tr); } ||
            requires(const typename codec<std::remove_cvref_t<T>>::rule_type &rule) {
              codec<std::remove_cvref_t<T>>::write(w, v, rule);
              codec<std::remove_cvref_t<T>>::read(r, rule);
+           } ||
+           requires(const typename codec<std::remove_cvref_t<T>>::rule_type &rule) {
+             codec<std::remove_cvref_t<T>>::write(w, v, rule);
+             codec<std::remove_cvref_t<T>>::read(tr, rule);
            });
 };
 
@@ -273,9 +284,13 @@ concept has_adl_proxy = requires(const std::remove_cvref_t<T> &v) {
 
 // 3. Custom ADL codec hooks (2-arg or 3-arg rule-aware)
 template <class T>
-concept has_adl_codec = requires(bit_writer<counting_sink> &w, const T &v, bit_reader<span_source<std::byte>> &r) {
+concept has_adl_codec = requires(
+    bit_writer<counting_sink> &w,
+    const T &v,
+    bit_reader<span_source<std::byte>, default_alloc_t, false> &r,
+    bit_reader<span_source<std::byte>, default_alloc_t, true> &tr) {
   bolt_write(w, v);
-  bolt_read(r, type<T>{});
+  requires(requires { bolt_read(r, type<T>{}); } || requires { bolt_read(tr, type<T>{}); });
 };
 
 template <class T>

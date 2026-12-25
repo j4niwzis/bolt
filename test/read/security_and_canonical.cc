@@ -257,3 +257,99 @@ TEST(Read, ZeroCopyIndexedMapViewForVariableLengthStrings) {
 }
 
 } // namespace
+
+namespace immov {
+
+struct NoMovePin {
+  std::uint32_t value = 0;
+  constexpr explicit NoMovePin(std::uint32_t v = 0) noexcept : value(v) {}
+  NoMovePin(const NoMovePin &) = delete;
+  NoMovePin(NoMovePin &&) = delete;
+  NoMovePin &operator=(const NoMovePin &) = delete;
+  NoMovePin &operator=(NoMovePin &&) = delete;
+};
+
+struct ImmovableNode {
+  NoMovePin head;
+  std::array<NoMovePin, 2> pair;
+  std::optional<NoMovePin> opt;
+  std::variant<NoMovePin, std::uint32_t> choice;
+  std::unique_ptr<ImmovableNode> next;
+};
+
+static_assert(!std::is_copy_constructible_v<NoMovePin>);
+static_assert(!std::is_move_constructible_v<NoMovePin>);
+static_assert(!std::is_copy_constructible_v<ImmovableNode>);
+static_assert(!std::is_move_constructible_v<ImmovableNode>);
+
+} // namespace immov
+
+namespace bolt {
+template <>
+struct codec<immov::NoMovePin> {
+  static constexpr void write(auto &w, const immov::NoMovePin &p) {
+    w.write_uleb128(p.value);
+  }
+  static constexpr immov::NoMovePin read(auto &r) requires(std::remove_cvref_t<decltype(r)>::throws) {
+    return immov::NoMovePin{r.template read_uleb128<std::uint32_t>()};
+  }
+  static consteval std::uint64_t hash() { return 0x4E4F4D4F5645ull; }
+};
+} // namespace bolt
+
+namespace {
+
+TEST(Read, ImmovableNonCopyableStructsInThrowingRead) {
+  // Build nested immovable structure in-place, serialize, and parse via guaranteed copy elision!
+  immov::ImmovableNode src{
+      immov::NoMovePin{10u},
+      {immov::NoMovePin{20u}, immov::NoMovePin{30u}},
+      std::optional<immov::NoMovePin>{std::in_place, 40u},
+      std::variant<immov::NoMovePin, std::uint32_t>{std::in_place_index<0>, 50u},
+      std::unique_ptr<immov::ImmovableNode>(new immov::ImmovableNode{
+          immov::NoMovePin{99u},
+          {immov::NoMovePin{1u}, immov::NoMovePin{2u}},
+          std::nullopt,
+          std::variant<immov::NoMovePin, std::uint32_t>{std::in_place_index<1>, 777u},
+          nullptr,
+      }),
+  };
+
+  auto wire = bolt::write(src);
+  auto got = bolt::read<immov::ImmovableNode>(wire);
+  EXPECT_EQ(got.head.value, 10u);
+  EXPECT_EQ(got.pair[0].value, 20u);
+  EXPECT_EQ(got.pair[1].value, 30u);
+  ASSERT_TRUE(got.opt.has_value());
+  EXPECT_EQ(got.opt->value, 40u);
+  ASSERT_EQ(got.choice.index(), 0u);
+  EXPECT_EQ(std::get<0>(got.choice).value, 50u);
+  ASSERT_NE(got.next, nullptr);
+  EXPECT_EQ(got.next->head.value, 99u);
+  EXPECT_EQ(got.next->pair[0].value, 1u);
+  EXPECT_EQ(got.next->pair[1].value, 2u);
+  EXPECT_FALSE(got.next->opt.has_value());
+  ASSERT_EQ(got.next->choice.index(), 1u);
+  EXPECT_EQ(std::get<1>(got.next->choice), 777u);
+  EXPECT_EQ(got.next->next, nullptr);
+
+  // read_prefix also works with immovable types!
+  auto wire_plus = wire;
+  wire_plus.push_back(std::byte{0xAB});
+  auto pref = bolt::read_prefix<immov::ImmovableNode>(wire_plus);
+  EXPECT_EQ(pref.value.head.value, 10u);
+  ASSERT_EQ(pref.rest.size(), 1u);
+  EXPECT_EQ(pref.rest[0], std::byte{0xAB});
+
+  // finish_guard still rejects trailing bytes on immovable bolt::read!
+  bool caught_trailing = false;
+  try {
+    auto bad = bolt::read<immov::ImmovableNode>(wire_plus);
+    (void)bad;
+  } catch (const bolt::bolt_error &ex) {
+    caught_trailing = ex.err.is<bolt::err::trailing_data>();
+  }
+  EXPECT_TRUE(caught_trailing);
+}
+
+} // namespace
