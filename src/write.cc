@@ -75,7 +75,7 @@ constexpr void write_one(bit_writer<Sink, Throw> &w, const RawT &val, const Rule
     w.write_bits(offset, T::width);
   } else if constexpr (is_bounded_v<T>) {
     if (val.value.size() > T::max_len) {
-      w.fail(err::length_limit_exceeded{val.value.size(), T::max_len});
+      w.fail(err::length_limit_exceeded{w.total_bits, val.value.size(), T::max_len});
       return;
     }
     write_one(w, val.value, rule);
@@ -115,17 +115,17 @@ constexpr void write_one(bit_writer<Sink, Throw> &w, const RawT &val, const Rule
       w.write_bits(std::bit_cast<std::uint64_t>(val), 64u);
     }
   } else if constexpr (string_like<T>) {
-    if (rule.max_len && val.size() > *rule.max_len) { w.fail(err::length_limit_exceeded{val.size(), *rule.max_len}); return; }
+    if (rule.max_len && val.size() > *rule.max_len) { w.fail(err::length_limit_exceeded{w.total_bits, val.size(), *rule.max_len}); return; }
     if (rule.utf8.value_or(true) && !is_valid_utf8(val)) { w.fail(err::invalid_utf8{}); return; }
     w.write_uleb128(val.size());
     w.write_aligned_chars(val);
   } else if constexpr (raw_bytes_like<T>) {
-    if (rule.max_len && val.size() > *rule.max_len) { w.fail(err::length_limit_exceeded{val.size(), *rule.max_len}); return; }
+    if (rule.max_len && val.size() > *rule.max_len) { w.fail(err::length_limit_exceeded{w.total_bits, val.size(), *rule.max_len}); return; }
     w.write_uleb128(val.size());
     w.write_aligned_bytes(std::span<const std::byte>(val.data(), val.size()));
   } else if constexpr (is_vector_v<T>) {
     using Elem = typename T::value_type;
-    if (rule.max_len && val.size() > *rule.max_len) { w.fail(err::element_limit_exceeded{val.size(), *rule.max_len}); return; }
+    if (rule.max_len && val.size() > *rule.max_len) { w.fail(err::element_limit_exceeded{w.total_bits, val.size(), *rule.max_len}); return; }
     w.write_uleb128(val.size());
     if !consteval {
       if constexpr (std::endian::native == std::endian::little && Sink::supports_bulk) {
@@ -184,7 +184,7 @@ constexpr void write_one(bit_writer<Sink, Throw> &w, const RawT &val, const Rule
     if (!val.ptr) { w.fail(err::out_of_range{}); return; }
     write_one(w, *val.ptr, rule.each);
   } else if constexpr (is_map_v<T>) {
-    if (rule.max_len && val.size() > *rule.max_len) { w.fail(err::element_limit_exceeded{val.size(), *rule.max_len}); return; }
+    if (rule.max_len && val.size() > *rule.max_len) { w.fail(err::element_limit_exceeded{w.total_bits, val.size(), *rule.max_len}); return; }
     w.write_uleb128(val.size());
     for (const auto &[k, v] : val) {
       write_one(w, k, rule.key);
@@ -197,7 +197,7 @@ constexpr void write_one(bit_writer<Sink, Throw> &w, const RawT &val, const Rule
       else return val.value;
     }();
     if (rule.max_len && m.size() > *rule.max_len) {
-      w.fail(err::element_limit_exceeded{m.size(), *rule.max_len});
+      w.fail(err::element_limit_exceeded{w.total_bits, m.size(), *rule.max_len});
       return;
     }
     w.write_uleb128(m.size());
@@ -233,7 +233,7 @@ constexpr void write_one(bit_writer<Sink, Throw> &w, const RawT &val, const Rule
   } else if constexpr (is_variant_v<T>) {
     using VT = variant_traits<T>;
     const std::size_t idx = val.index();
-    if (idx >= VT::size) { w.fail(err::invalid_variant_index{idx, VT::size}); return; }
+    if (idx >= VT::size) { w.fail(err::invalid_variant_index{w.total_bits, idx, VT::size}); return; }
     w.write_bits(idx, VT::tag_bits);
     [&]<std::size_t... Is>(std::index_sequence<Is...>) {
       ((idx == Is ? (write_one(w, VT::template get<Is>(val), rule.template get<Is>()), void()) : void()), ...);

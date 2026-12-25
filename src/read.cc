@@ -584,7 +584,7 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     BOLT_READ_VAL(len_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t len = static_cast<std::size_t>(len_u64);
     const std::size_t cap = rule.max_len ? std::min(*rule.max_len, r.lim.max_bytes) : r.lim.max_bytes;
-    if (len > cap) return r.template fail<T>(err::length_limit_exceeded{len, cap}, start);
+    if (len > cap) return r.template fail<T>(err::length_limit_exceeded{start, len, cap}, start);
     if constexpr (std::same_as<T, std::string_view>) {
       static_assert(Source::has_char_objects || (Source::is_contiguous && has_start_lifetime_as),
                     "bolt: decoding into std::string_view requires a contiguous char buffer "
@@ -608,7 +608,7 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     BOLT_READ_VAL(len_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t len = static_cast<std::size_t>(len_u64);
     const std::size_t cap = rule.max_len ? std::min(*rule.max_len, r.lim.max_bytes) : r.lim.max_bytes;
-    if (len > cap) return r.template fail<T>(err::length_limit_exceeded{len, cap}, start);
+    if (len > cap) return r.template fail<T>(err::length_limit_exceeded{start, len, cap}, start);
     if constexpr (std::same_as<T, std::span<const std::byte>>) {
       static_assert(Source::has_byte_objects,
                     "bolt: decoding into std::span<const std::byte> requires a contiguous std::span<const std::byte> input.");
@@ -622,7 +622,7 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     BOLT_READ_VAL(count_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t count = static_cast<std::size_t>(count_u64);
     const std::size_t cap = rule.max_len ? std::min(*rule.max_len, r.lim.max_elements) : r.lim.max_elements;
-    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{count, cap}, start);
+    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{start, count, cap}, start);
     if constexpr (!std::is_empty_v<Elem>) {
       if (auto hint = r.remaining_bits_hint(); hint && count > *hint) {
         return r.template fail<T>(err::unexpected_eof{}, start);
@@ -761,7 +761,7 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     BOLT_READ_VAL(count_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t count = static_cast<std::size_t>(count_u64);
     const std::size_t cap = rule.max_len ? std::min(*rule.max_len, r.lim.max_elements) : r.lim.max_elements;
-    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{count, cap}, start);
+    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{start, count, cap}, start);
     if (auto hint = r.remaining_bits_hint(); hint && count > *hint) {
       return r.template fail<T>(err::unexpected_eof{}, start);
     }
@@ -811,7 +811,7 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     BOLT_READ_VAL(count_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t count = static_cast<std::size_t>(count_u64);
     const std::size_t cap = rule.max_len ? std::min(*rule.max_len, r.lim.max_elements) : r.lim.max_elements;
-    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{count, cap}, start);
+    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{start, count, cap}, start);
     if (entry_bits > 0u && count > (std::numeric_limits<std::size_t>::max() / entry_bits)) {
       return r.template fail<T>(err::unexpected_eof{}, start);
     }
@@ -854,14 +854,14 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     BOLT_READ_VAL(count_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t count = static_cast<std::size_t>(count_u64);
     const std::size_t cap = rule.max_len ? std::min(*rule.max_len, r.lim.max_elements) : r.lim.max_elements;
-    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{count, cap}, start);
+    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{start, count, cap}, start);
     T view;
     view.lim = r.lim;
     if (count == 0u) return view;
     BOLT_READ_VAL(payload_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t payload_size = static_cast<std::size_t>(payload_u64);
     if (payload_size > r.lim.max_bytes) {
-      return r.template fail<T>(err::length_limit_exceeded{payload_size, r.lim.max_bytes}, start);
+      return r.template fail<T>(err::length_limit_exceeded{start, payload_size, r.lim.max_bytes}, start);
     }
     const unsigned off_bytes = payload_size <= 0xFFu ? 1u
                              : payload_size <= 0xFFFFu ? 2u
@@ -910,13 +910,13 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     BOLT_READ_VAL(count_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t count = static_cast<std::size_t>(count_u64);
     const std::size_t cap = rule.max_len ? std::min(*rule.max_len, r.lim.max_elements) : r.lim.max_elements;
-    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{count, cap}, start);
+    if (count > cap) return r.template fail<T>(err::element_limit_exceeded{start, count, cap}, start);
     T out{make_with_alloc<MapT>(select_self_alloc(ctx))};
     if (count == 0u) return out;
     BOLT_READ_VAL(payload_u64, r.template read_uleb128<std::uint64_t>());
     const std::size_t payload_size = static_cast<std::size_t>(payload_u64);
     if (payload_size > r.lim.max_bytes) {
-      return r.template fail<T>(err::length_limit_exceeded{payload_size, r.lim.max_bytes}, start);
+      return r.template fail<T>(err::length_limit_exceeded{start, payload_size, r.lim.max_bytes}, start);
     }
     const unsigned off_bytes = payload_size <= 0xFFu ? 1u
                              : payload_size <= 0xFFFFu ? 2u
@@ -956,7 +956,7 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
     const std::size_t start = r.bit_pos;
     BOLT_READ_VAL(tag, r.read_bits(VT::tag_bits));
     if (tag >= VT::size) {
-      return r.template fail<T>(err::invalid_variant_index{static_cast<std::size_t>(tag), VT::size}, start);
+      return r.template fail<T>(err::invalid_variant_index{start, static_cast<std::size_t>(tag), VT::size}, start);
     }
     auto dispatch_alt = [&]<std::size_t Is>() {
       using Alt = typename VT::template alt_t<Is>;
@@ -990,13 +990,13 @@ constexpr result_t<Throw, std::remove_cvref_t<RawT>> read_one(
         if constexpr (I + 1u < VT::size) {
           return self.template operator()<I + 1u>(self);
         } else {
-          detail::raise_error(error{err::invalid_variant_index{static_cast<std::size_t>(tag), VT::size}, start});
+          detail::raise_error(error{err::invalid_variant_index{start, static_cast<std::size_t>(tag), VT::size}, start});
         }
       };
       return dispatch_prvalue.template operator()<0>(dispatch_prvalue);
     } else {
       std::expected<T, error> out =
-          std::unexpected(error{err::invalid_variant_index{static_cast<std::size_t>(tag), VT::size}, start});
+          std::unexpected(error{err::invalid_variant_index{start, static_cast<std::size_t>(tag), VT::size}, start});
       [&]<std::size_t... Is>(std::index_sequence<Is...>) {
         (([&] {
           if (tag == Is) {
