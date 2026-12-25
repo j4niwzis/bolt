@@ -925,9 +925,11 @@ consteval std::uint64_t schema_hash_impl(std::uint64_t h, const Rule &rule) {
     constexpr std::size_t n = aggregate_arity<T>();
     h = fnv_mix(h, 0x50u);
     h = fnv_mix(h, n);
-    [&]<std::size_t... Is>(std::index_sequence<Is...>) {
-      ((h = schema_hash_impl<field_value_t<Is, T>, NextSeen>(h, rule.template get<Is>())), ...);
-    }(std::make_index_sequence<n>{});
+    if constexpr (n > 0u) {
+      [&]<std::size_t... Is>(std::index_sequence<Is...>) {
+        ((h = schema_hash_impl<field_value_t<Is, T>, NextSeen>(h, rule.template get<Is>())), ...);
+      }(std::make_index_sequence<n>{});
+    }
     return h;
   } else {
     return fnv_mix(h, 0xFFu);
