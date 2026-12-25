@@ -393,7 +393,29 @@ namespace bolt::detail {
 [[noreturn]]
 #endif
 void throw_bolt_error_rt(error e) {
-  throw bolt_error(std::move(e));
+  const std::size_t pos = e.bit_offset;
+  spl::visit(
+      spl::overloaded{
+          [&](const err::unexpected_eof &) { throw ex::unexpected_eof(pos); },
+          [&](const err::buffer_too_small &) { throw ex::buffer_too_small(pos); },
+          [&](const err::trailing_data &) { throw ex::trailing_data(pos); },
+          [&](const err::non_canonical_padding &) { throw ex::non_canonical_padding(pos); },
+          [&](const err::non_canonical_varint &) { throw ex::non_canonical_varint(pos); },
+          [&](const err::varint_overflow &) { throw ex::varint_overflow(pos); },
+          [&](const err::invalid_variant_index &v) { throw ex::invalid_variant_index(pos, v.index, v.max_alternatives); },
+          [&](const err::out_of_range &) { throw ex::out_of_range(pos); },
+          [&](const err::non_finite_float &) { throw ex::non_finite_float(pos); },
+          [&](const err::invalid_utf8 &) { throw ex::invalid_utf8(pos); },
+          [&](const err::length_limit_exceeded &v) { throw ex::length_limit_exceeded(pos, v.actual, v.limit); },
+          [&](const err::element_limit_exceeded &v) { throw ex::element_limit_exceeded(pos, v.actual, v.limit); },
+          [&](const err::depth_limit_exceeded &v) { throw ex::depth_limit_exceeded(pos, v.limit); },
+          [&](const err::allocation_limit_exceeded &v) { throw ex::allocation_limit_exceeded(pos, v.requested, v.limit); },
+          [&](const err::duplicate_or_unsorted_key &) { throw ex::duplicate_or_unsorted_key(pos); },
+          [&](const err::missing_terminator &) { throw ex::missing_terminator(pos); },
+          [&](const err::custom &v) { throw ex::custom(pos, v.code); },
+      },
+      e.kind);
+  std::unreachable();
 }
 
 } // namespace bolt::detail

@@ -19,47 +19,251 @@ inline constexpr bool has_start_lifetime_as = true;
 inline constexpr bool has_start_lifetime_as = false;
 #endif
 
-namespace err {
-struct unexpected_eof { friend constexpr bool operator==(const unexpected_eof &, const unexpected_eof &) = default; };
-struct buffer_too_small { friend constexpr bool operator==(const buffer_too_small &, const buffer_too_small &) = default; };
-struct trailing_data { friend constexpr bool operator==(const trailing_data &, const trailing_data &) = default; };
-struct non_canonical_padding { friend constexpr bool operator==(const non_canonical_padding &, const non_canonical_padding &) = default; };
-struct non_canonical_varint { friend constexpr bool operator==(const non_canonical_varint &, const non_canonical_varint &) = default; };
-struct varint_overflow { friend constexpr bool operator==(const varint_overflow &, const varint_overflow &) = default; };
-struct invalid_variant_index {
+struct empty_error_base {
+  friend constexpr bool operator==(const empty_error_base &, const empty_error_base &) = default;
+};
+
+struct bolt_error : std::runtime_error {
+  std::size_t bit_offset = 0;
+
+  explicit bolt_error(std::size_t pos, const char *msg = "bolt error")
+      : std::runtime_error(msg), bit_offset(pos) {}
+
+  [[nodiscard]] std::size_t byte_offset() const noexcept { return bit_offset / 8u; }
+};
+
+namespace err_base {
+
+template <class Base>
+struct unexpected_eof : Base {
+  static constexpr const char *message = "bolt: unexpected eof";
+  constexpr unexpected_eof() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit unexpected_eof(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const unexpected_eof &, const unexpected_eof &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct buffer_too_small : Base {
+  static constexpr const char *message = "bolt: output buffer too small";
+  constexpr buffer_too_small() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit buffer_too_small(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const buffer_too_small &, const buffer_too_small &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct trailing_data : Base {
+  static constexpr const char *message = "bolt: trailing data after decoded value";
+  constexpr trailing_data() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit trailing_data(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const trailing_data &, const trailing_data &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct non_canonical_padding : Base {
+  static constexpr const char *message = "bolt: non-zero canonical padding bits";
+  constexpr non_canonical_padding() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit non_canonical_padding(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const non_canonical_padding &, const non_canonical_padding &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct non_canonical_varint : Base {
+  static constexpr const char *message = "bolt: non-canonical overlong varint";
+  constexpr non_canonical_varint() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit non_canonical_varint(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const non_canonical_varint &, const non_canonical_varint &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct varint_overflow : Base {
+  static constexpr const char *message = "bolt: varint overflow";
+  constexpr varint_overflow() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit varint_overflow(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const varint_overflow &, const varint_overflow &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct invalid_variant_index : Base {
+  static constexpr const char *message = "bolt: invalid variant index";
   std::size_t index = 0;
   std::size_t max_alternatives = 0;
-  friend constexpr bool operator==(const invalid_variant_index &, const invalid_variant_index &) = default;
+  constexpr invalid_variant_index(std::size_t idx = 0, std::size_t max_alt = 0) noexcept
+    requires std::same_as<Base, empty_error_base>
+      : index(idx), max_alternatives(max_alt) {}
+  explicit invalid_variant_index(std::size_t pos, std::size_t idx = 0, std::size_t max_alt = 0)
+    requires std::derived_from<Base, bolt_error>
+      : Base(pos, message), index(idx), max_alternatives(max_alt) {}
+  friend constexpr bool operator==(const invalid_variant_index &, const invalid_variant_index &)
+    requires std::same_as<Base, empty_error_base> = default;
 };
-struct out_of_range { friend constexpr bool operator==(const out_of_range &, const out_of_range &) = default; };
-struct non_finite_float { friend constexpr bool operator==(const non_finite_float &, const non_finite_float &) = default; };
-struct invalid_utf8 { friend constexpr bool operator==(const invalid_utf8 &, const invalid_utf8 &) = default; };
-struct length_limit_exceeded {
+
+template <class Base>
+struct out_of_range : Base {
+  static constexpr const char *message = "bolt: value out of range";
+  constexpr out_of_range() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit out_of_range(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const out_of_range &, const out_of_range &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct non_finite_float : Base {
+  static constexpr const char *message = "bolt: non-finite floating-point value";
+  constexpr non_finite_float() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit non_finite_float(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const non_finite_float &, const non_finite_float &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct invalid_utf8 : Base {
+  static constexpr const char *message = "bolt: invalid UTF-8 sequence";
+  constexpr invalid_utf8() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit invalid_utf8(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const invalid_utf8 &, const invalid_utf8 &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct length_limit_exceeded : Base {
+  static constexpr const char *message = "bolt: length limit exceeded";
   std::size_t actual = 0;
   std::size_t limit = 0;
-  friend constexpr bool operator==(const length_limit_exceeded &, const length_limit_exceeded &) = default;
+  constexpr length_limit_exceeded(std::size_t a = 0, std::size_t l = 0) noexcept
+    requires std::same_as<Base, empty_error_base>
+      : actual(a), limit(l) {}
+  explicit length_limit_exceeded(std::size_t pos, std::size_t a = 0, std::size_t l = 0)
+    requires std::derived_from<Base, bolt_error>
+      : Base(pos, message), actual(a), limit(l) {}
+  friend constexpr bool operator==(const length_limit_exceeded &, const length_limit_exceeded &)
+    requires std::same_as<Base, empty_error_base> = default;
 };
-struct element_limit_exceeded {
+
+template <class Base>
+struct element_limit_exceeded : Base {
+  static constexpr const char *message = "bolt: element limit exceeded";
   std::size_t actual = 0;
   std::size_t limit = 0;
-  friend constexpr bool operator==(const element_limit_exceeded &, const element_limit_exceeded &) = default;
+  constexpr element_limit_exceeded(std::size_t a = 0, std::size_t l = 0) noexcept
+    requires std::same_as<Base, empty_error_base>
+      : actual(a), limit(l) {}
+  explicit element_limit_exceeded(std::size_t pos, std::size_t a = 0, std::size_t l = 0)
+    requires std::derived_from<Base, bolt_error>
+      : Base(pos, message), actual(a), limit(l) {}
+  friend constexpr bool operator==(const element_limit_exceeded &, const element_limit_exceeded &)
+    requires std::same_as<Base, empty_error_base> = default;
 };
-struct depth_limit_exceeded {
+
+template <class Base>
+struct depth_limit_exceeded : Base {
+  static constexpr const char *message = "bolt: nesting depth limit exceeded";
   std::size_t limit = 0;
-  friend constexpr bool operator==(const depth_limit_exceeded &, const depth_limit_exceeded &) = default;
+  constexpr depth_limit_exceeded(std::size_t l = 0) noexcept
+    requires std::same_as<Base, empty_error_base>
+      : limit(l) {}
+  explicit depth_limit_exceeded(std::size_t pos, std::size_t l = 0)
+    requires std::derived_from<Base, bolt_error>
+      : Base(pos, message), limit(l) {}
+  friend constexpr bool operator==(const depth_limit_exceeded &, const depth_limit_exceeded &)
+    requires std::same_as<Base, empty_error_base> = default;
 };
-struct allocation_limit_exceeded {
+
+template <class Base>
+struct allocation_limit_exceeded : Base {
+  static constexpr const char *message = "bolt: allocation byte limit exceeded";
   std::size_t requested = 0;
   std::size_t limit = 0;
-  friend constexpr bool operator==(const allocation_limit_exceeded &, const allocation_limit_exceeded &) = default;
+  constexpr allocation_limit_exceeded(std::size_t req = 0, std::size_t l = 0) noexcept
+    requires std::same_as<Base, empty_error_base>
+      : requested(req), limit(l) {}
+  explicit allocation_limit_exceeded(std::size_t pos, std::size_t req = 0, std::size_t l = 0)
+    requires std::derived_from<Base, bolt_error>
+      : Base(pos, message), requested(req), limit(l) {}
+  friend constexpr bool operator==(const allocation_limit_exceeded &, const allocation_limit_exceeded &)
+    requires std::same_as<Base, empty_error_base> = default;
 };
-struct duplicate_or_unsorted_key { friend constexpr bool operator==(const duplicate_or_unsorted_key &, const duplicate_or_unsorted_key &) = default; };
-struct missing_terminator { friend constexpr bool operator==(const missing_terminator &, const missing_terminator &) = default; };
-struct custom {
+
+template <class Base>
+struct duplicate_or_unsorted_key : Base {
+  static constexpr const char *message = "bolt: duplicate or unsorted map key";
+  constexpr duplicate_or_unsorted_key() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit duplicate_or_unsorted_key(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const duplicate_or_unsorted_key &, const duplicate_or_unsorted_key &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct missing_terminator : Base {
+  static constexpr const char *message = "bolt: missing terminator byte";
+  constexpr missing_terminator() noexcept requires std::same_as<Base, empty_error_base> = default;
+  explicit missing_terminator(std::size_t pos) requires std::derived_from<Base, bolt_error> : Base(pos, message) {}
+  friend constexpr bool operator==(const missing_terminator &, const missing_terminator &)
+    requires std::same_as<Base, empty_error_base> = default;
+};
+
+template <class Base>
+struct custom : Base {
+  static constexpr const char *message = "bolt: custom codec error";
   std::uint32_t code = 0;
-  friend constexpr bool operator==(const custom &, const custom &) = default;
+  constexpr custom(std::uint32_t c = 0) noexcept
+    requires std::same_as<Base, empty_error_base>
+      : code(c) {}
+  explicit custom(std::size_t pos, std::uint32_t c = 0)
+    requires std::derived_from<Base, bolt_error>
+      : Base(pos, message), code(c) {}
+  friend constexpr bool operator==(const custom &, const custom &)
+    requires std::same_as<Base, empty_error_base> = default;
 };
+
+} // namespace err_base
+
+// Value-based error alternatives (empty base, constexpr-friendly, used in bolt::error_kind).
+namespace err {
+using unexpected_eof = err_base::unexpected_eof<empty_error_base>;
+using buffer_too_small = err_base::buffer_too_small<empty_error_base>;
+using trailing_data = err_base::trailing_data<empty_error_base>;
+using non_canonical_padding = err_base::non_canonical_padding<empty_error_base>;
+using non_canonical_varint = err_base::non_canonical_varint<empty_error_base>;
+using varint_overflow = err_base::varint_overflow<empty_error_base>;
+using invalid_variant_index = err_base::invalid_variant_index<empty_error_base>;
+using out_of_range = err_base::out_of_range<empty_error_base>;
+using non_finite_float = err_base::non_finite_float<empty_error_base>;
+using invalid_utf8 = err_base::invalid_utf8<empty_error_base>;
+using length_limit_exceeded = err_base::length_limit_exceeded<empty_error_base>;
+using element_limit_exceeded = err_base::element_limit_exceeded<empty_error_base>;
+using depth_limit_exceeded = err_base::depth_limit_exceeded<empty_error_base>;
+using allocation_limit_exceeded = err_base::allocation_limit_exceeded<empty_error_base>;
+using duplicate_or_unsorted_key = err_base::duplicate_or_unsorted_key<empty_error_base>;
+using missing_terminator = err_base::missing_terminator<empty_error_base>;
+using custom = err_base::custom<empty_error_base>;
 } // namespace err
+
+// Dedicated exception hierarchy (each derives from bolt::bolt_error : std::runtime_error).
+namespace ex {
+using unexpected_eof = err_base::unexpected_eof<bolt_error>;
+using buffer_too_small = err_base::buffer_too_small<bolt_error>;
+using trailing_data = err_base::trailing_data<bolt_error>;
+using non_canonical_padding = err_base::non_canonical_padding<bolt_error>;
+using non_canonical_varint = err_base::non_canonical_varint<bolt_error>;
+using varint_overflow = err_base::varint_overflow<bolt_error>;
+using invalid_variant_index = err_base::invalid_variant_index<bolt_error>;
+using out_of_range = err_base::out_of_range<bolt_error>;
+using non_finite_float = err_base::non_finite_float<bolt_error>;
+using invalid_utf8 = err_base::invalid_utf8<bolt_error>;
+using length_limit_exceeded = err_base::length_limit_exceeded<bolt_error>;
+using element_limit_exceeded = err_base::element_limit_exceeded<bolt_error>;
+using depth_limit_exceeded = err_base::depth_limit_exceeded<bolt_error>;
+using allocation_limit_exceeded = err_base::allocation_limit_exceeded<bolt_error>;
+using duplicate_or_unsorted_key = err_base::duplicate_or_unsorted_key<bolt_error>;
+using missing_terminator = err_base::missing_terminator<bolt_error>;
+using custom = err_base::custom<bolt_error>;
+} // namespace ex
 
 using error_kind = spl::variant<
     err::unexpected_eof,
@@ -99,13 +303,6 @@ struct error {
   friend constexpr bool operator==(const error &, const error &) = default;
 };
 
-struct bolt_error : std::runtime_error {
-  error err;
-
-  explicit bolt_error(error e)
-      : std::runtime_error("bolt error"), err(std::move(e)) {}
-};
-
 template <bool Throw, class R>
 using result_t = std::conditional_t<Throw, R, std::expected<R, error>>;
 
@@ -122,7 +319,7 @@ void throw_bolt_error_rt(error e);
 
 [[noreturn]] constexpr void raise_error(error e) {
   if consteval {
-    throw bolt_error(std::move(e));
+    throw bolt_error(e.bit_offset);
   } else {
     throw_bolt_error_rt(std::move(e));
   }

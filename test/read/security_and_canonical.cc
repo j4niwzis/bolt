@@ -135,25 +135,39 @@ struct CtPoint {
 };
 
 TEST(Read, DirectThrowingReadAndWriteThrowBoltError) {
-  // Throwing bolt::read throws bolt::bolt_error with exact variant payload and bit_offset
+  // Throwing bolt::read throws dedicated bolt::ex::<Type> deriving from bolt::bolt_error!
   std::array<std::byte, 2> overlong{std::byte{0x80}, std::byte{0x00}};
-  bool caught = false;
+  bool caught_specific = false;
   try {
     (void)bolt::read<std::uint32_t>(overlong);
-  } catch (const bolt::bolt_error &ex) {
-    caught = true;
-    EXPECT_TRUE(ex.err.is<bolt::err::non_canonical_varint>());
-    EXPECT_EQ(ex.err.bit_offset, 0u);
+  } catch (const bolt::ex::non_canonical_varint &ex) {
+    caught_specific = true;
+    EXPECT_EQ(ex.bit_offset, 0u);
+    EXPECT_NE(std::string_view(ex.what()).find("varint"), std::string_view::npos);
   }
-  EXPECT_TRUE(caught);
+  EXPECT_TRUE(caught_specific);
 
-  // Throwing bolt::write throws bolt::bolt_error directly on non-finite float
+  // Also catchable via base bolt::bolt_error and with structured payload fields directly on the exception!
+  auto long_s = bolt::write(std::string("abcdefgh"));
+  bool caught_len = false;
+  try {
+    (void)bolt::read<std::string>(long_s, {.max_bytes = 4});
+  } catch (const bolt::ex::length_limit_exceeded &ex) {
+    caught_len = true;
+    EXPECT_EQ(ex.actual, 8u);
+    EXPECT_EQ(ex.limit, 4u);
+    const bolt::bolt_error &base = ex;
+    EXPECT_EQ(base.bit_offset, 0u);
+  }
+  EXPECT_TRUE(caught_len);
+
+  // Throwing bolt::write throws bolt::ex::non_finite_float directly
   bool caught_w = false;
   try {
     (void)bolt::write(std::numeric_limits<float>::quiet_NaN());
-  } catch (const bolt::bolt_error &ex) {
+  } catch (const bolt::ex::non_finite_float &ex) {
     caught_w = true;
-    EXPECT_TRUE(ex.err.is<bolt::err::non_finite_float>());
+    EXPECT_EQ(ex.bit_offset, 0u);
   }
   EXPECT_TRUE(caught_w);
 
@@ -341,13 +355,14 @@ TEST(Read, ImmovableNonCopyableStructsInThrowingRead) {
   ASSERT_EQ(pref.rest.size(), 1u);
   EXPECT_EQ(pref.rest[0], std::byte{0xAB});
 
-  // finish_guard still rejects trailing bytes on immovable bolt::read!
+  // finish_guard still rejects trailing bytes on immovable bolt::read with bolt::ex::trailing_data!
   bool caught_trailing = false;
   try {
     auto bad = bolt::read<immov::ImmovableNode>(wire_plus);
     (void)bad;
-  } catch (const bolt::bolt_error &ex) {
-    caught_trailing = ex.err.is<bolt::err::trailing_data>();
+  } catch (const bolt::ex::trailing_data &ex) {
+    caught_trailing = true;
+    EXPECT_EQ(ex.byte_offset(), wire.size());
   }
   EXPECT_TRUE(caught_trailing);
 }
