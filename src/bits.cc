@@ -1,0 +1,1156 @@
+// SPDX-License-Identifier: AGPL-3.0-only
+// bolt.bits: single-pass canonical bit/byte writer & bounds-checked reader
+// supporting contiguous spans (std::byte / char / uint8_t), input_iterator/input_range,
+// zero-alloc streaming byte_iterator, AVX2/SSE2/NEON/SWAR SIMD kernels,
+// and strict UB-free object model (zero reinterpret_cast).
+module;
+#include <cstring>
+#include <version>
+export module bolt.bits;
+
+import std;
+
+export namespace bolt {
+
+#if defined(__cpp_lib_start_lifetime_as) && __cpp_lib_start_lifetime_as >= 202207L
+inline constexpr bool has_start_lifetime_as = true;
+#else
+inline constexpr bool has_start_lifetime_as = false;
+#endif
+
+enum class error_kind : std::uint8_t {
+  none = 0,
+  unexpected_eof,
+  buffer_too_small,
+  trailing_data,
+  non_canonical_padding,
+  non_canonical_varint,
+  varint_overflow,
+  invalid_variant_index,
+  out_of_range,
+  non_finite_float,
+  invalid_utf8,
+  length_limit_exceeded,
+  element_limit_exceeded,
+  depth_limit_exceeded,
+  allocation_limit_exceeded,
+  duplicate_or_unsorted_key,
+  missing_terminator,
+  custom,
+};
+
+struct error {
+  error_kind kind = error_kind::none;
+  std::size_t bit_offset = 0;
+
+  [[nodiscard]] constexpr std::size_t byte_offset() const noexcept { return bit_offset / 8u; }
+  friend constexpr bool operator==(const error &, const error &) = default;
+};
+
+struct limits {
+  std::size_t max_bytes = 1u << 20;     // 1 MiB default total decoded byte cap
+  std::size_t max_elements = 65536u;    // Max elements per container
+  std::size_t max_depth = 32u;          // Max recursion/nesting depth
+  bool allow_non_finite = false;        // Reject NaN / +-Inf by default
+  bool check_utf8 = true;               // Strict UTF-8 validation by default
+};
+
+// Runtime SIMD kernels (implemented in src/simd.cc with automatic x86-64 AVX2/SSE2 dispatch,
+// ARM NEON, and portable SWAR — keeps SIMD intrinsics completely out of the module interface!).
+namespace simd {
+
+struct varint_batch_res {
+  std::size_t bytes_consumed = 0;
+  error_kind err = error_kind::none;
+};
+
+[[nodiscard]] std::size_t find_non_ascii(const char *p, std::size_t n) noexcept;
+[[nodiscard]] bool all_finite_f32_rt(const float *p, std::size_t n) noexcept;
+[[nodiscard]] bool all_finite_f64_rt(const double *p, std::size_t n) noexcept;
+[[nodiscard]] varint_batch_res decode_uleb128_u32_batch(
+    const void *src_raw, std::size_t avail, std::uint32_t *dst, std::size_t count) noexcept;
+[[nodiscard]] std::size_t encode_uleb128_u32_batch(
+    const std::uint32_t *src, std::size_t count, void *dst_raw, std::size_t cap, bool &ok) noexcept;
+
+} // namespace simd
+
+// Strictly UB-free & constexpr UTF-8 validator with AVX2 / SSE2 / NEON / SWAR ASCII fast-path.
+[[nodiscard]] constexpr bool is_valid_utf8(std::string_view s) noexcept {
+  const std::size_t n = s.size();
+  const char *p = s.data();
+  std::size_t i = 0;
+  auto at = [&](std::size_t k) noexcept -> unsigned char { return static_cast<unsigned char>(p[k]); };
+
+  while (i < n) {
+    if !consteval {
+      i += simd::find_non_ascii(p + i, n - i);
+      if (i >= n) break;
+    }
+    const unsigned char c = at(i);
+    if (c <= 0x7Fu) {
+      ++i;
+    } else if (c >= 0xC2u && c <= 0xDFu) {
+      if (i + 1u >= n || (at(i + 1u) & 0xC0u) != 0x80u) return false;
+      i += 2u;
+    } else if (c >= 0xE0u && c <= 0xEFu) {
+      if (i + 2u >= n) return false;
+      const unsigned char c1 = at(i + 1u), c2 = at(i + 2u);
+      if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u) return false;
+      if (c == 0xE0u && c1 < 0xA0u) return false;
+      if (c == 0xEDu && c1 >= 0xA0u) return false;
+      i += 3u;
+    } else if (c >= 0xF0u && c <= 0xF4u) {
+      if (i + 3u >= n) return false;
+      const unsigned char c1 = at(i + 1u), c2 = at(i + 2u), c3 = at(i + 3u);
+      if ((c1 & 0xC0u) != 0x80u || (c2 & 0xC0u) != 0x80u || (c3 & 0xC0u) != 0x80u) return false;
+      if (c == 0xF0u && c1 < 0x90u) return false;
+      if (c == 0xF4u && c1 > 0x8Fu) return false;
+      i += 4u;
+    } else {
+      return false;
+    }
+  }
+  return true;
+}
+
+[[nodiscard]] constexpr bool all_finite_f32(std::span<const float> xs) noexcept {
+  if !consteval {
+    return simd::all_finite_f32_rt(xs.data(), xs.size());
+  }
+  for (float x : xs) {
+    if ((std::bit_cast<std::uint32_t>(x) & 0x7F800000u) == 0x7F800000u) return false;
+  }
+  return true;
+}
+
+[[nodiscard]] constexpr bool all_finite_f64(std::span<const double> xs) noexcept {
+  if !consteval {
+    return simd::all_finite_f64_rt(xs.data(), xs.size());
+  }
+  for (double x : xs) {
+    if ((std::bit_cast<std::uint64_t>(x) & 0x7FF0000000000000ull) == 0x7FF0000000000000ull) return false;
+  }
+  return true;
+}
+
+// ---- Byte sinks for bit_writer --------------------------------------------
+
+template <class Alloc = std::allocator<std::byte>>
+struct vector_sink {
+  static constexpr bool supports_bulk = true;
+  static constexpr bool supports_direct_u64 = false;
+  std::vector<std::byte, Alloc> bytes;
+  constexpr vector_sink() requires std::default_initializable<Alloc> = default;
+  constexpr explicit vector_sink(const Alloc &a) : bytes(a) {}
+  constexpr bool put(std::uint8_t b) {
+    bytes.push_back(static_cast<std::byte>(b));
+    return true;
+  }
+  bool put_bulk(const void *src, std::size_t n) {
+    if (n == 0u) return true;
+    const std::size_t old = bytes.size();
+    bytes.resize(old + n);
+    std::memcpy(bytes.data() + old, src, n);
+    return true;
+  }
+  // Reserve contiguous writable scratch space for direct SIMD encoders, then commit actual length.
+  void *prepare_bulk(std::size_t max_n) {
+    const std::size_t old = bytes.size();
+    bytes.resize(old + max_n);
+    return bytes.data() + old;
+  }
+  void commit_bulk(std::size_t old_plus_reserved, std::size_t actual_n) {
+    bytes.resize(old_plus_reserved + actual_n);
+  }
+  std::size_t current_size() const noexcept { return bytes.size(); }
+};
+
+template <class Alloc = std::allocator<char>>
+struct string_sink {
+  static constexpr bool supports_bulk = true;
+  static constexpr bool supports_direct_u64 = false;
+  std::basic_string<char, std::char_traits<char>, Alloc> bytes;
+  constexpr string_sink() requires std::default_initializable<Alloc> = default;
+  constexpr explicit string_sink(const Alloc &a) : bytes(a) {}
+  constexpr bool put(std::uint8_t b) {
+    bytes.push_back(static_cast<char>(b));
+    return true;
+  }
+  bool put_bulk(const void *src, std::size_t n) {
+    if (n == 0u) return true;
+    const std::size_t old = bytes.size();
+    bytes.resize_and_overwrite(old + n, [&](char *buf, std::size_t total) noexcept {
+      std::memcpy(buf + old, src, n);
+      return total;
+    });
+    return true;
+  }
+};
+
+template <class ByteT>
+  requires(std::same_as<ByteT, std::byte> || std::same_as<ByteT, char>)
+struct span_sink {
+  static constexpr bool supports_bulk = true;
+  static constexpr bool supports_direct_u64 = true;
+  std::span<ByteT> out;
+  std::size_t pos = 0;
+  constexpr bool put(std::uint8_t b) noexcept {
+    if (pos >= out.size()) return false;
+    out[pos++] = static_cast<ByteT>(b);
+    return true;
+  }
+  bool put_bulk(const void *src, std::size_t n) noexcept {
+    if (n > out.size() - pos) return false;
+    if (n > 0u) std::memcpy(out.data() + pos, src, n);
+    pos += n;
+    return true;
+  }
+  // Single-instruction 8-byte store when >= 8 bytes remain (zstd-style bitbuffer flush!)
+  bool try_put_u64_prefix(std::uint64_t word, std::size_t nbytes) noexcept {
+    if (out.size() - pos >= 8u) {
+      std::memcpy(out.data() + pos, &word, 8u);
+      pos += nbytes;
+      return true;
+    }
+    return false;
+  }
+};
+
+struct counting_sink {
+  static constexpr bool supports_bulk = true;
+  static constexpr bool supports_direct_u64 = false;
+  std::size_t bytes = 0;
+  constexpr bool put(std::uint8_t) noexcept {
+    ++bytes;
+    return true;
+  }
+  constexpr bool put_bulk(const void *, std::size_t n) noexcept {
+    bytes += n;
+    return true;
+  }
+};
+
+template <class OutIt>
+struct iterator_sink {
+  static constexpr bool supports_bulk = false;
+  static constexpr bool supports_direct_u64 = false;
+  OutIt it;
+  constexpr bool put(std::uint8_t b) {
+    if constexpr (requires { *it = std::byte{}; }) {
+      *it++ = static_cast<std::byte>(b);
+    } else {
+      *it++ = static_cast<char>(b);
+    }
+    return true;
+  }
+};
+
+// ---- Single-pass LSB-first canonical bit writer ---------------------------
+
+template <class Sink>
+class bit_writer {
+public:
+  Sink sink;
+  std::uint64_t acc = 0;
+  unsigned nbits = 0;
+  std::size_t total_bits = 0;
+  error err{};
+
+  constexpr bit_writer() requires std::default_initializable<Sink> : sink() {}
+  constexpr explicit bit_writer(Sink s) : sink(std::move(s)) {}
+
+  [[nodiscard]] constexpr bool ok() const noexcept { return err.kind == error_kind::none; }
+  [[nodiscard]] constexpr bool is_byte_aligned() const noexcept { return (nbits & 7u) == 0u; }
+
+  constexpr void fail(error_kind k) noexcept {
+    if (err.kind == error_kind::none) err = {k, total_bits};
+  }
+
+  // Flush accumulated whole bytes: single 8-byte mov on span_sink, or deferred until >= 32 bits!
+  constexpr void flush_whole_bytes() {
+    const unsigned nbytes = nbits >> 3u;
+    if (nbytes == 0u) return;
+    if !consteval {
+      if constexpr (Sink::supports_direct_u64 && std::endian::native == std::endian::little) {
+        if (sink.try_put_u64_prefix(acc, nbytes)) {
+          const unsigned shift = nbytes << 3u;
+          acc = (shift == 64u) ? 0u : (acc >> shift);
+          nbits -= shift;
+          return;
+        }
+      }
+    }
+    while (nbits >= 8u) {
+      if (!sink.put(static_cast<std::uint8_t>(acc & 0xFFu))) {
+        fail(error_kind::buffer_too_small);
+        return;
+      }
+      acc >>= 8u;
+      nbits -= 8u;
+    }
+  }
+
+  constexpr void write_bits(std::uint64_t value, unsigned count) {
+    if (!ok() || count == 0u) return;
+    if (count > 64u) {
+      fail(error_kind::out_of_range);
+      return;
+    }
+    const std::uint64_t mask = (count == 64u) ? ~std::uint64_t{0} : ((std::uint64_t{1} << count) - 1u);
+    value &= mask;
+    // Fast path: accumulate in 64-bit register; only flush when >= 32 bits buffered!
+    if (count <= 64u - nbits) {
+      acc |= value << nbits;
+      nbits += count;
+      total_bits += count;
+      if (nbits >= 32u) flush_whole_bytes();
+      return;
+    }
+    // Flush buffered whole bytes first so room opens up
+    flush_whole_bytes();
+    if (!ok()) return;
+    if (count <= 64u - nbits) {
+      acc |= value << nbits;
+      nbits += count;
+      total_bits += count;
+      if (nbits >= 32u) flush_whole_bytes();
+      return;
+    }
+    // Split across 64-bit boundary (nbits is 1..7, count is 58..64)
+    const unsigned first = 64u - nbits;
+    acc |= (value & ((std::uint64_t{1} << first) - 1u)) << nbits;
+    nbits = 64u;
+    total_bits += first;
+    flush_whole_bytes();
+    if (!ok()) return;
+    const unsigned second = count - first;
+    acc = value >> first;
+    nbits = second;
+    total_bits += second;
+  }
+
+  constexpr void write_bool(bool b) { write_bits(b ? 1u : 0u, 1u); }
+  constexpr void write_u8(std::uint8_t v) { write_bits(v, 8u); }
+
+  constexpr void align_to_byte() {
+    if (!ok()) return;
+    if (nbits >= 8u) flush_whole_bytes();
+    if (!ok()) return;
+    if (nbits > 0u) {
+      total_bits += (8u - nbits);
+      if (!sink.put(static_cast<std::uint8_t>(acc & 0xFFu))) {
+        fail(error_kind::buffer_too_small);
+        return;
+      }
+      acc = 0;
+      nbits = 0;
+    }
+  }
+
+  // Raw little-endian aligned bulk write (used by strings, byte vectors, and aligned fixed/float arrays).
+  void write_aligned_raw(const void *src, std::size_t n) {
+    align_to_byte();
+    if (!ok() || n == 0u) return;
+    if constexpr (Sink::supports_bulk) {
+      if (!sink.put_bulk(src, n)) {
+        fail(error_kind::buffer_too_small);
+        return;
+      }
+      total_bits += n * 8u;
+    } else {
+      const auto *p = static_cast<const unsigned char *>(src);
+      for (std::size_t i = 0; i < n; ++i) {
+        if (!sink.put(static_cast<std::uint8_t>(p[i]))) {
+          fail(error_kind::buffer_too_small);
+          return;
+        }
+        total_bits += 8u;
+      }
+    }
+  }
+
+  // SIMD batch encode for aligned vector<uint32_t> on span_sink / vector_sink.
+  bool try_write_aligned_u32_varints(const std::uint32_t *src, std::size_t count) {
+    if (!is_byte_aligned()) return false;
+    if constexpr (Sink::supports_direct_u64) {
+      align_to_byte();
+      if (!ok()) return true;
+      bool batch_ok = true;
+      const std::size_t written =
+          simd::encode_uleb128_u32_batch(src, count, sink.out.data() + sink.pos, sink.out.size() - sink.pos, batch_ok);
+      if (!batch_ok) {
+        fail(error_kind::buffer_too_small);
+        return true;
+      }
+      sink.pos += written;
+      total_bits += written * 8u;
+      return true;
+    } else if constexpr (requires(Sink &s) { s.prepare_bulk(0u); }) {
+      align_to_byte();
+      if (!ok()) return true;
+      const std::size_t old = sink.current_size();
+      const std::size_t max_bytes = count * 5u;
+      void *buf = sink.prepare_bulk(max_bytes);
+      bool batch_ok = true;
+      const std::size_t written = simd::encode_uleb128_u32_batch(src, count, buf, max_bytes, batch_ok);
+      sink.commit_bulk(old, written);
+      total_bits += written * 8u;
+      return true;
+    }
+    return false;
+  }
+
+  constexpr void write_aligned_bytes(std::span<const std::byte> data) {
+    align_to_byte();
+    if (!ok()) return;
+    if !consteval {
+      if constexpr (Sink::supports_bulk) {
+        if (!sink.put_bulk(data.data(), data.size())) {
+          fail(error_kind::buffer_too_small);
+          return;
+        }
+        total_bits += data.size() * 8u;
+        return;
+      }
+    }
+    for (std::byte b : data) {
+      if (!sink.put(std::to_integer<std::uint8_t>(b))) {
+        fail(error_kind::buffer_too_small);
+        return;
+      }
+      total_bits += 8u;
+    }
+  }
+
+  constexpr void write_aligned_chars(std::string_view data) {
+    align_to_byte();
+    if (!ok()) return;
+    if !consteval {
+      if constexpr (Sink::supports_bulk) {
+        if (!sink.put_bulk(data.data(), data.size())) {
+          fail(error_kind::buffer_too_small);
+          return;
+        }
+        total_bits += data.size() * 8u;
+        return;
+      }
+    }
+    for (char c : data) {
+      if (!sink.put(static_cast<std::uint8_t>(static_cast<unsigned char>(c)))) {
+        fail(error_kind::buffer_too_small);
+        return;
+      }
+      total_bits += 8u;
+    }
+  }
+
+  // Output iterator streaming aligned bytes directly into sink (for zero-alloc knot/chevron adapters!).
+  struct byte_out_iterator {
+    using iterator_category = std::output_iterator_tag;
+    using value_type = void;
+    using difference_type = std::ptrdiff_t;
+    using pointer = void;
+    using reference = void;
+
+    bit_writer *w = nullptr;
+
+    constexpr byte_out_iterator &operator*() noexcept { return *this; }
+    constexpr byte_out_iterator &operator++() noexcept { return *this; }
+    constexpr byte_out_iterator operator++(int) noexcept { return *this; }
+
+    constexpr byte_out_iterator &operator=(char c) {
+      if (w && w->ok()) {
+        if (!w->sink.put(static_cast<std::uint8_t>(static_cast<unsigned char>(c)))) {
+          w->fail(error_kind::buffer_too_small);
+        } else {
+          w->total_bits += 8u;
+        }
+      }
+      return *this;
+    }
+    constexpr byte_out_iterator &operator=(std::byte b) {
+      return (*this = static_cast<char>(std::to_integer<unsigned char>(b)));
+    }
+    constexpr byte_out_iterator &operator=(std::uint8_t u) {
+      return (*this = static_cast<char>(u));
+    }
+  };
+
+  constexpr byte_out_iterator byte_iterator() {
+    align_to_byte();
+    return byte_out_iterator{this};
+  }
+
+  constexpr void write_uleb128(std::uint64_t v) {
+    if (!ok()) return;
+    if (v < 0x80u) {
+      write_bits(v, 8u);
+      return;
+    }
+    if (v < 0x4000u) {
+      const std::uint64_t packed = ((v & 0x7Fu) | 0x80u) | ((v >> 7u) << 8u);
+      write_bits(packed, 16u);
+      return;
+    }
+    do {
+      std::uint8_t byte = static_cast<std::uint8_t>(v & 0x7Fu);
+      v >>= 7u;
+      if (v != 0u) byte |= 0x80u;
+      write_bits(byte, 8u);
+    } while (v != 0u && ok());
+  }
+
+  constexpr void write_sleb128(std::int64_t v) {
+    const auto uv = static_cast<std::uint64_t>(v);
+    const std::uint64_t zz = (uv << 1u) ^ static_cast<std::uint64_t>(v >> 63);
+    write_uleb128(zz);
+  }
+
+  constexpr void finish() { align_to_byte(); }
+};
+
+// ---- Input sources for bit_reader -----------------------------------------
+
+template <class ByteT>
+  requires(std::same_as<ByteT, std::byte> || std::same_as<ByteT, char> || std::same_as<ByteT, std::uint8_t>)
+struct span_source {
+  using element_type = ByteT;
+  static constexpr bool is_contiguous = true;
+  static constexpr bool is_chunked = false;
+  static constexpr bool has_char_objects = std::same_as<ByteT, char>;
+  static constexpr bool has_byte_objects = std::same_as<ByteT, std::byte>;
+
+  std::span<const ByteT> data;
+  std::size_t pos = 0;
+
+  [[nodiscard]] constexpr bool eof() const noexcept { return pos >= data.size(); }
+  [[nodiscard]] constexpr std::size_t remaining_bytes() const noexcept { return data.size() - pos; }
+  [[nodiscard]] constexpr std::optional<std::uint8_t> get_byte() noexcept {
+    if (pos >= data.size()) return std::nullopt;
+    if constexpr (std::same_as<ByteT, std::byte>) {
+      return std::to_integer<std::uint8_t>(data[pos++]);
+    } else {
+      return static_cast<std::uint8_t>(static_cast<unsigned char>(data[pos++]));
+    }
+  }
+  constexpr void unread(std::size_t n) noexcept { pos -= n; }
+  [[nodiscard]] constexpr std::optional<std::span<const ByteT>> take_span(std::size_t n) noexcept {
+    if (n > data.size() - pos) return std::nullopt;
+    auto out = data.subspan(pos, n);
+    pos += n;
+    return out;
+  }
+  [[nodiscard]] constexpr std::span<const ByteT> rest() const noexcept { return data.subspan(pos); }
+  [[nodiscard]] std::uint64_t peek_u64_unchecked() const noexcept {
+    std::uint64_t w = 0;
+    std::memcpy(&w, data.data() + pos, 8u);
+    return w;
+  }
+  void copy_unchecked(void *dst, std::size_t n) noexcept {
+    if (n > 0u) std::memcpy(dst, data.data() + pos, n);
+    pos += n;
+  }
+};
+
+template <std::input_iterator It, std::sentinel_for<It> Sent>
+struct range_source {
+  using raw_val = std::remove_cvref_t<std::iter_value_t<It>>;
+  static_assert(std::same_as<raw_val, std::byte> || std::same_as<raw_val, char> || std::same_as<raw_val, std::uint8_t>,
+                "bolt: input_iterator value type must be std::byte, char, or uint8_t");
+  static constexpr bool is_contiguous = false;
+  static constexpr bool is_chunked = false;
+  static constexpr bool has_char_objects = false;
+  static constexpr bool has_byte_objects = false;
+
+  It cur;
+  Sent end;
+  std::array<std::uint8_t, 8> pushback{};
+  std::size_t pb_len = 0;
+
+  [[nodiscard]] constexpr bool eof() { return pb_len == 0u && cur == end; }
+  [[nodiscard]] constexpr std::optional<std::uint8_t> get_byte() {
+    if (pb_len > 0u) return pushback[--pb_len];
+    if (cur == end) return std::nullopt;
+    const auto v = *cur;
+    ++cur;
+    if constexpr (std::same_as<raw_val, std::byte>) return std::to_integer<std::uint8_t>(v);
+    else return static_cast<std::uint8_t>(static_cast<unsigned char>(v));
+  }
+  constexpr void push_byte(std::uint8_t b) noexcept { pushback[pb_len++] = b; }
+};
+
+// Producer yielding non-empty contiguous byte chunks until an empty span signals EOF.
+template <class P>
+concept byte_chunk_producer =
+    !std::ranges::input_range<std::remove_cvref_t<P>> &&
+    requires(std::remove_reference_t<P> &p) {
+      { p.next_chunk() } -> std::convertible_to<std::span<const std::byte>>;
+    };
+
+template <class Producer>
+struct chunk_source {
+  using element_type = std::byte;
+  static constexpr bool is_contiguous = false;
+  static constexpr bool is_chunked = true;
+  static constexpr bool has_char_objects = false;
+  static constexpr bool has_byte_objects = false;
+
+  Producer prod;
+  std::span<const std::byte> cur{};
+  std::size_t pos = 0;
+  std::array<std::uint8_t, 8> pushback{};
+  std::size_t pb_len = 0;
+  bool done = false;
+
+  bool ensure_chunk() {
+    while (pos >= cur.size() && !done) {
+      cur = prod.next_chunk();
+      pos = 0;
+      if (cur.empty()) done = true;
+    }
+    return pos < cur.size();
+  }
+
+  [[nodiscard]] bool eof() {
+    if (pb_len > 0u) return false;
+    return !ensure_chunk();
+  }
+
+  [[nodiscard]] std::size_t chunk_remaining() const noexcept {
+    return (pb_len == 0u && pos <= cur.size()) ? (cur.size() - pos) : 0u;
+  }
+
+  [[nodiscard]] std::uint64_t peek_u64_unchecked() const noexcept {
+    std::uint64_t w = 0;
+    std::memcpy(&w, cur.data() + pos, 8u);
+    return w;
+  }
+
+  [[nodiscard]] std::optional<std::uint8_t> get_byte() {
+    if (pb_len > 0u) return pushback[--pb_len];
+    if (!ensure_chunk()) return std::nullopt;
+    return std::to_integer<std::uint8_t>(cur[pos++]);
+  }
+
+  void push_byte(std::uint8_t b) noexcept { pushback[pb_len++] = b; }
+
+  // Bulk copy across chunk boundaries via memcpy.
+  bool copy_exact(void *dst_raw, std::size_t n) {
+    auto *dst = static_cast<unsigned char *>(dst_raw);
+    while (n > 0u && pb_len > 0u) {
+      *dst++ = pushback[--pb_len];
+      --n;
+    }
+    while (n > 0u) {
+      if (!ensure_chunk()) return false;
+      const std::size_t take = std::min(n, cur.size() - pos);
+      std::memcpy(dst, cur.data() + pos, take);
+      pos += take;
+      dst += take;
+      n -= take;
+    }
+    return true;
+  }
+};
+
+// Default allocator tag (zero overhead when caller does not supply a custom allocator / PMR resource).
+struct default_alloc_t {};
+inline constexpr default_alloc_t default_alloc{};
+
+// Marker base for structured per-field / per-container allocator plans.
+struct alloc_plan_base {};
+
+template <class A>
+concept alloc_plan_like = std::derived_from<std::remove_cvref_t<A>, alloc_plan_base>;
+
+template <class A>
+concept single_allocator_arg =
+    !std::same_as<std::remove_cvref_t<A>, limits> &&
+    !std::same_as<std::remove_cvref_t<A>, default_alloc_t> &&
+    !alloc_plan_like<A> &&
+    (std::convertible_to<std::remove_cvref_t<A>, std::pmr::memory_resource *> ||
+     requires { typename std::allocator_traits<std::remove_cvref_t<A>>::value_type; });
+
+template <class A>
+concept allocator_arg_like = single_allocator_arg<A> || alloc_plan_like<A>;
+
+template <class Elem, class Alloc>
+[[nodiscard]] constexpr auto rebind_for(const Alloc &alloc) {
+  if constexpr (std::convertible_to<Alloc, std::pmr::memory_resource *>) {
+    return std::pmr::polymorphic_allocator<Elem>(static_cast<std::pmr::memory_resource *>(alloc));
+  } else {
+    using Rebound = typename std::allocator_traits<Alloc>::template rebind_alloc<Elem>;
+    return Rebound(alloc);
+  }
+}
+
+template <class Container, class Alloc>
+[[nodiscard]] constexpr Container make_with_alloc(const Alloc &alloc) {
+  if constexpr (std::same_as<Alloc, default_alloc_t>) {
+    return Container{};
+  } else if constexpr (std::convertible_to<Alloc, std::pmr::memory_resource *>) {
+    if constexpr (std::uses_allocator_v<Container, std::pmr::polymorphic_allocator<std::byte>>) {
+      return Container(std::pmr::polymorphic_allocator<std::byte>(static_cast<std::pmr::memory_resource *>(alloc)));
+    } else {
+      return Container{};
+    }
+  } else if constexpr (std::uses_allocator_v<Container, Alloc>) {
+    return Container(alloc);
+  } else if constexpr (requires {
+                         typename Container::allocator_type;
+                         typename Container::value_type;
+                         typename std::allocator_traits<Alloc>::template rebind_alloc<typename Container::value_type>;
+                       }) {
+    using Rebound = typename std::allocator_traits<Alloc>::template rebind_alloc<typename Container::value_type>;
+    if constexpr (std::constructible_from<Container, Rebound>) {
+      return Container(Rebound(alloc));
+    } else {
+      return Container{};
+    }
+  } else {
+    return Container{};
+  }
+}
+
+// ---- Single-pass LSB-first bounds-checked bit reader ----------------------
+
+template <class Source = span_source<std::byte>, class Alloc = default_alloc_t>
+class bit_reader {
+public:
+  using source_type = Source;
+  using allocator_type = Alloc;
+  Source src;
+  [[no_unique_address]] Alloc alloc;
+  std::uint64_t acc = 0;
+  unsigned nbits = 0;
+  std::size_t bit_pos = 0;
+  limits lim{};
+  std::size_t alloc_bytes = 0;
+  std::size_t depth = 0;
+
+  constexpr explicit bit_reader(Source s, limits l = {})
+    requires std::default_initializable<Alloc>
+      : src(std::move(s)), alloc(), lim(l) {}
+
+  constexpr explicit bit_reader(Source s, limits l, Alloc a)
+      : src(std::move(s)), alloc(std::move(a)), lim(l) {}
+
+  [[nodiscard]] constexpr bool is_byte_aligned() const noexcept { return (nbits & 7u) == 0u; }
+
+  [[nodiscard]] constexpr std::optional<std::size_t> remaining_bits_hint() const noexcept {
+    if constexpr (Source::is_contiguous) {
+      return src.remaining_bytes() * 8u + nbits;
+    } else {
+      return std::nullopt;
+    }
+  }
+
+  // Branchless 64-bit refill for contiguous or chunked little-endian buffers (ensures >= 56 bits buffered when available).
+  constexpr void refill_fast() noexcept {
+    if !consteval {
+      if constexpr (Source::is_contiguous && std::endian::native == std::endian::little) {
+        if (src.remaining_bytes() >= 8u) {
+          const std::uint64_t w = src.peek_u64_unchecked();
+          const unsigned shift = nbits;
+          const unsigned consume_bytes = (63u - shift) >> 3u;
+          acc |= (w << shift);
+          src.pos += consume_bytes;
+          nbits = shift + (consume_bytes << 3u);
+          return;
+        }
+      } else if constexpr (Source::is_chunked && std::endian::native == std::endian::little) {
+        if (src.chunk_remaining() >= 8u) {
+          const std::uint64_t w = src.peek_u64_unchecked();
+          const unsigned shift = nbits;
+          const unsigned consume_bytes = (63u - shift) >> 3u;
+          acc |= (w << shift);
+          src.pos += consume_bytes;
+          nbits = shift + (consume_bytes << 3u);
+          return;
+        }
+      }
+    }
+    while (nbits <= 56u) {
+      auto b = src.get_byte();
+      if (!b) break;
+      acc |= static_cast<std::uint64_t>(*b) << nbits;
+      nbits += 8u;
+    }
+  }
+
+  constexpr std::expected<std::uint64_t, error> read_bits(unsigned count) {
+    if (count == 0u) return std::uint64_t{0};
+    if (count > 64u) return std::unexpected(error{error_kind::out_of_range, bit_pos});
+
+    if (count <= 56u) {
+      if (nbits < count) {
+        refill_fast();
+        if (nbits < count) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+      }
+      const std::uint64_t mask = (std::uint64_t{1} << count) - 1u;
+      const std::uint64_t out = acc & mask;
+      acc >>= count;
+      nbits -= count;
+      bit_pos += count;
+      return out;
+    }
+
+    auto lo = read_bits(32u);
+    if (!lo) return std::unexpected(lo.error());
+    auto hi = read_bits(count - 32u);
+    if (!hi) return std::unexpected(hi.error());
+    return *lo | (*hi << 32u);
+  }
+
+  constexpr std::expected<bool, error> read_bool() {
+    if (nbits == 0u) {
+      refill_fast();
+      if (nbits == 0u) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+    }
+    const bool out = (acc & 1u) != 0u;
+    acc >>= 1u;
+    --nbits;
+    ++bit_pos;
+    return out;
+  }
+
+  constexpr std::expected<void, error> align_to_byte() {
+    if (nbits == 0u) return {};
+    const unsigned pad = nbits & 7u;
+    if (pad != 0u) {
+      const std::uint64_t mask = (std::uint64_t{1} << pad) - 1u;
+      if ((acc & mask) != 0u) {
+        return std::unexpected(error{error_kind::non_canonical_padding, bit_pos});
+      }
+      acc >>= pad;
+      nbits -= pad;
+      bit_pos += pad;
+    }
+    const std::size_t whole = nbits >> 3u;
+    if constexpr (Source::is_contiguous) {
+      src.unread(whole);
+    } else if constexpr (Source::is_chunked) {
+      if (src.pb_len == 0u && whole <= src.pos) {
+        src.pos -= whole;
+      } else {
+        for (std::size_t i = whole; i > 0u; --i) {
+          src.push_byte(static_cast<std::uint8_t>((acc >> ((i - 1u) * 8u)) & 0xFFu));
+        }
+      }
+    } else {
+      for (std::size_t i = whole; i > 0u; --i) {
+        src.push_byte(static_cast<std::uint8_t>((acc >> ((i - 1u) * 8u)) & 0xFFu));
+      }
+    }
+    acc = 0;
+    nbits = 0;
+    return {};
+  }
+
+  // Raw aligned bulk read into contiguous memory (used by aligned fixed/float array fast-path).
+  std::expected<void, error> read_aligned_raw(void *dst, std::size_t nbytes)
+    requires(Source::is_contiguous)
+  {
+    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    if (nbytes > src.remaining_bytes()) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+    src.copy_unchecked(dst, nbytes);
+    bit_pos += nbytes * 8u;
+    return {};
+  }
+
+  // SIMD batch decode for aligned vector<uint32_t> on contiguous source.
+  std::expected<void, error> read_aligned_u32_varints(std::uint32_t *dst, std::size_t count)
+    requires(Source::is_contiguous)
+  {
+    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    const std::size_t start_pos = bit_pos;
+    auto res = simd::decode_uleb128_u32_batch(src.data.data() + src.pos, src.remaining_bytes(), dst, count);
+    if (res.err != error_kind::none) {
+      return std::unexpected(error{res.err, start_pos + res.bytes_consumed * 8u});
+    }
+    src.pos += res.bytes_consumed;
+    bit_pos += res.bytes_consumed * 8u;
+    return {};
+  }
+
+  // Strictly UB-free aligned span view (only enabled for contiguous sources of matching object type,
+  // or std::byte -> char when std::start_lifetime_as_array is available).
+  template <class ElemT>
+    requires(Source::is_contiguous && (std::same_as<ElemT, typename Source::element_type> ||
+                                       (std::same_as<ElemT, char> && has_start_lifetime_as)))
+  constexpr std::expected<std::span<const ElemT>, error> read_aligned_view(std::size_t len) {
+    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    auto s = src.take_span(len);
+    if (!s) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+    bit_pos += len * 8u;
+    if constexpr (std::same_as<ElemT, typename Source::element_type>) {
+      return *s;
+    } else {
+#if defined(__cpp_lib_start_lifetime_as) && __cpp_lib_start_lifetime_as >= 202207L
+      const char *p = std::start_lifetime_as_array<const char>(s->data(), s->size());
+      return std::span<const char>(p, s->size());
+#endif
+    }
+  }
+
+  // Copy aligned bytes into StringT (std::string, std::pmr::string, or custom-allocator basic_string).
+  template <class StringT = std::string, class LocalAlloc>
+  constexpr std::expected<StringT, error> read_aligned_string(std::size_t len, const LocalAlloc &local_alloc) {
+    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    if constexpr (Source::is_contiguous) {
+      if (len > src.remaining_bytes()) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+    }
+    if (auto c = charge_alloc(len); !c) return std::unexpected(c.error());
+    StringT s = make_with_alloc<StringT>(local_alloc);
+    if !consteval {
+      if constexpr (Source::is_contiguous) {
+        s.resize_and_overwrite(len, [&](char *buf, std::size_t n) noexcept {
+          src.copy_unchecked(buf, n);
+          return n;
+        });
+        bit_pos += len * 8u;
+        return s;
+      } else if constexpr (Source::is_chunked) {
+        bool ok_copy = false;
+        s.resize_and_overwrite(len, [&](char *buf, std::size_t n) noexcept {
+          ok_copy = src.copy_exact(buf, n);
+          return ok_copy ? n : 0u;
+        });
+        if (!ok_copy) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+        bit_pos += len * 8u;
+        return s;
+      }
+    }
+    s.reserve(len);
+    for (std::size_t i = 0; i < len; ++i) {
+      auto b = src.get_byte();
+      if (!b) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+      s.push_back(static_cast<char>(*b));
+      bit_pos += 8u;
+    }
+    return s;
+  }
+
+  template <class StringT = std::string>
+  constexpr std::expected<StringT, error> read_aligned_string(std::size_t len) {
+    return read_aligned_string<StringT>(len, alloc);
+  }
+
+  template <class VecT = std::vector<std::byte>, class LocalAlloc>
+  constexpr std::expected<VecT, error> read_aligned_byte_vec(std::size_t len, const LocalAlloc &local_alloc) {
+    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    if constexpr (Source::is_contiguous) {
+      if (len > src.remaining_bytes()) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+    }
+    if (auto c = charge_alloc(len); !c) return std::unexpected(c.error());
+    VecT out = make_with_alloc<VecT>(local_alloc);
+    if !consteval {
+      if constexpr (Source::is_contiguous) {
+        out.resize(len);
+        src.copy_unchecked(out.data(), len);
+        bit_pos += len * 8u;
+        return out;
+      } else if constexpr (Source::is_chunked) {
+        out.resize(len);
+        if (!src.copy_exact(out.data(), len)) {
+          return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+        }
+        bit_pos += len * 8u;
+        return out;
+      }
+    }
+    out.reserve(len);
+    for (std::size_t i = 0; i < len; ++i) {
+      auto b = src.get_byte();
+      if (!b) return std::unexpected(error{error_kind::unexpected_eof, bit_pos});
+      out.push_back(static_cast<std::byte>(*b));
+      bit_pos += 8u;
+    }
+    return out;
+  }
+
+  template <class VecT = std::vector<std::byte>>
+  constexpr std::expected<VecT, error> read_aligned_byte_vec(std::size_t len) {
+    return read_aligned_byte_vec<VecT>(len, alloc);
+  }
+
+  // Single-pass NUL-terminated aligned byte stream (propagates allocator too!).
+  template <class StringT = std::string, class LocalAlloc>
+  constexpr std::expected<StringT, error> read_until_nul(std::size_t max_len, const LocalAlloc &local_alloc) {
+    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    const std::size_t cap = std::min(max_len, lim.max_bytes);
+    if !consteval {
+      if constexpr (Source::is_contiguous) {
+        const std::size_t avail = src.remaining_bytes();
+        const std::size_t search = std::min(cap + 1u, avail);
+        const void *found = std::memchr(src.data.data() + src.pos, 0, search);
+        if (!found) {
+          return std::unexpected(error{avail <= cap ? error_kind::missing_terminator : error_kind::length_limit_exceeded, bit_pos});
+        }
+        const std::size_t len = static_cast<std::size_t>(
+            static_cast<const unsigned char *>(found) - static_cast<const unsigned char *>(static_cast<const void *>(src.data.data() + src.pos)));
+        if (auto c = charge_alloc(len); !c) return std::unexpected(c.error());
+        StringT out = make_with_alloc<StringT>(local_alloc);
+        out.resize_and_overwrite(len, [&](char *buf, std::size_t n) noexcept {
+          if (n > 0u) std::memcpy(buf, src.data.data() + src.pos, n);
+          return n;
+        });
+        src.pos += len + 1u;
+        bit_pos += (len + 1u) * 8u;
+        return out;
+      }
+    }
+    StringT out = make_with_alloc<StringT>(local_alloc);
+    for (std::size_t i = 0; i <= cap; ++i) {
+      auto b = src.get_byte();
+      if (!b) return std::unexpected(error{error_kind::missing_terminator, bit_pos});
+      bit_pos += 8u;
+      if (*b == 0u) return out;
+      if (i == cap) return std::unexpected(error{error_kind::length_limit_exceeded, bit_pos});
+      if (auto c = charge_alloc(1u); !c) return std::unexpected(c.error());
+      out.push_back(static_cast<char>(*b));
+    }
+    return std::unexpected(error{error_kind::length_limit_exceeded, bit_pos});
+  }
+
+  template <class StringT = std::string>
+  constexpr std::expected<StringT, error> read_until_nul(std::size_t max_len) {
+    return read_until_nul<StringT>(max_len, alloc);
+  }
+
+  // Zero-copy NUL-terminated view when reading from contiguous char buffer
+  // (or contiguous std::byte buffer when std::start_lifetime_as_array is available!).
+  constexpr std::expected<std::string_view, error> read_until_nul_view(std::size_t max_len)
+    requires(Source::has_char_objects || (Source::is_contiguous && has_start_lifetime_as))
+  {
+    if (auto a = align_to_byte(); !a) return std::unexpected(a.error());
+    const std::size_t cap = std::min(max_len, lim.max_bytes);
+    const std::size_t avail = src.remaining_bytes();
+    auto make_sv = [&](std::size_t len) noexcept -> std::string_view {
+      const auto *ptr = src.data.data() + src.pos;
+      src.pos += len + 1u;
+      bit_pos += (len + 1u) * 8u;
+      if constexpr (Source::has_char_objects) {
+        return std::string_view(ptr, len);
+      } else {
+#if defined(__cpp_lib_start_lifetime_as) && __cpp_lib_start_lifetime_as >= 202207L
+        return std::string_view(std::start_lifetime_as_array<const char>(ptr, len), len);
+#else
+        return {};
+#endif
+      }
+    };
+    if !consteval {
+      const std::size_t search = std::min(cap + 1u, avail);
+      const void *found = std::memchr(src.data.data() + src.pos, 0, search);
+      if (!found) {
+        return std::unexpected(error{avail <= cap ? error_kind::missing_terminator : error_kind::length_limit_exceeded, bit_pos});
+      }
+      const std::size_t len = static_cast<std::size_t>(
+          static_cast<const unsigned char *>(found) - static_cast<const unsigned char *>(static_cast<const void *>(src.data.data() + src.pos)));
+      return make_sv(len);
+    }
+    const std::size_t lim_n = std::min(cap, avail);
+    auto is_nul = [&](std::size_t i) noexcept -> bool {
+      if constexpr (Source::has_char_objects) return src.data[src.pos + i] == '\0';
+      else return src.data[src.pos + i] == std::byte{0};
+    };
+    for (std::size_t i = 0; i < lim_n; ++i) {
+      if (is_nul(i)) return make_sv(i);
+    }
+    if (avail > cap && is_nul(cap)) return make_sv(cap);
+    return std::unexpected(error{avail <= cap ? error_kind::missing_terminator : error_kind::length_limit_exceeded, bit_pos});
+  }
+
+  template <std::unsigned_integral U>
+  constexpr std::expected<U, error> read_uleb128() {
+    constexpr unsigned max_bits = sizeof(U) * 8u;
+    const std::size_t start_pos = bit_pos;
+
+    if (nbits < 16u) refill_fast();
+    if (nbits >= 8u) {
+      const std::uint64_t b0 = acc & 0xFFu;
+      if ((b0 & 0x80u) == 0u) {
+        acc >>= 8u;
+        nbits -= 8u;
+        bit_pos += 8u;
+        return static_cast<U>(b0);
+      }
+      if constexpr (max_bits >= 16u) {
+        if (nbits >= 16u) {
+          const std::uint64_t b1 = (acc >> 8u) & 0xFFu;
+          if ((b1 & 0x80u) == 0u) {
+            if (b1 == 0u) return std::unexpected(error{error_kind::non_canonical_varint, start_pos});
+            acc >>= 16u;
+            nbits -= 16u;
+            bit_pos += 16u;
+            return static_cast<U>((b0 & 0x7Fu) | (b1 << 7u));
+          }
+        }
+      }
+    }
+
+    std::uint64_t result = 0;
+    unsigned shift = 0;
+    for (unsigned step = 0;; ++step) {
+      auto byte_exp = read_bits(8u);
+      if (!byte_exp) return std::unexpected(byte_exp.error());
+      const std::uint8_t b = static_cast<std::uint8_t>(*byte_exp);
+      const std::uint64_t low = b & 0x7Fu;
+      const bool cont = (b & 0x80u) != 0u;
+      if (!cont && step > 0u && low == 0u) {
+        return std::unexpected(error{error_kind::non_canonical_varint, start_pos});
+      }
+      if (shift >= max_bits) {
+        return std::unexpected(error{error_kind::varint_overflow, start_pos});
+      }
+      const unsigned avail = max_bits - shift;
+      if (avail < 7u && (low >> avail) != 0u) {
+        return std::unexpected(error{error_kind::varint_overflow, start_pos});
+      }
+      result |= low << shift;
+      if (!cont) return static_cast<U>(result);
+      shift += 7u;
+    }
+  }
+
+  template <std::signed_integral S>
+  constexpr std::expected<S, error> read_sleb128() {
+    using U = std::make_unsigned_t<S>;
+    auto zz = read_uleb128<U>();
+    if (!zz) return std::unexpected(zz.error());
+    const U v = *zz;
+    return static_cast<S>((v >> 1u) ^ (~(v & 1u) + 1u));
+  }
+
+  constexpr std::expected<void, error> charge_alloc(std::size_t bytes) noexcept {
+    if (bytes > lim.max_bytes || alloc_bytes > lim.max_bytes - bytes) {
+      return std::unexpected(error{error_kind::allocation_limit_exceeded, bit_pos});
+    }
+    alloc_bytes += bytes;
+    return {};
+  }
+
+  constexpr std::expected<void, error> enter_depth(std::size_t local_max) noexcept {
+    const std::size_t cap = std::min(local_max, lim.max_depth);
+    if (depth >= cap) {
+      return std::unexpected(error{error_kind::depth_limit_exceeded, bit_pos});
+    }
+    ++depth;
+    return {};
+  }
+
+  constexpr void leave_depth() noexcept {
+    if (depth > 0u) --depth;
+  }
+
+  constexpr std::expected<void, error> finish_exact() {
+    if (auto a = align_to_byte(); !a) return a;
+    if (!src.eof()) {
+      return std::unexpected(error{error_kind::trailing_data, bit_pos});
+    }
+    return {};
+  }
+};
+
+} // namespace bolt

@@ -1,0 +1,10 @@
+build/
+build-*/
+CMakeUserPresets.json
+cme-lock.json
+.cache/
+*.pcm
+*.o
+*.a
+*.so
+*.tar.gz
